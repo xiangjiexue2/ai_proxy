@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ai_proxy // 控制台</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23070b14'/%3E%3Cpath d='M30 66 L50 30 L70 66 M37 54 H63' stroke='%2322d3ee' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="bg-grid"></div>
+<div class="bg-glow glow-a"></div>
+<div class="bg-glow glow-b"></div>
+
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand"><span class="brand-dot"></span>ai_proxy</div>
+    <div class="brand-sub">LLM GATEWAY CONSOLE</div>
+    <nav>
+      <a data-page="overview" class="active">◈ 概览</a>
+      <a data-page="proxy">⚙ 代理设置</a>
+      <a data-page="mcp">⌬ MCP 服务</a>
+      <a data-page="cache">▤ 报文缓存</a>
+      <a data-page="errors">⚠ 错误分析</a>
+    </nav>
+    <div class="side-foot">
+      <div id="port-info">—</div>
+      <div id="server-info">—</div>
+      <div class="sys-line"><span class="pulse"></span>SYSTEM ONLINE</div>
+    </div>
+  </aside>
+  <main>
+
+    <!-- ============ 概览 ============ -->
+    <section id="page-overview" class="page">
+      <h1><span class="h1-accent">OVERVIEW</span> 概览</h1>
+      <div class="stats6">
+        <div class="card stat"><div class="stat-label">今日 TOKENS</div><div class="stat-value" id="st-today-tokens">—</div><div class="stat-sub" id="st-today-reqs-sub"></div></div>
+        <div class="card stat"><div class="stat-label">今日 请求</div><div class="stat-value" id="st-today-reqs">—</div><div class="stat-sub" id="st-today-err-sub"></div></div>
+        <div class="card stat"><div class="stat-label">本月 TOKENS</div><div class="stat-value" id="st-month-tokens">—</div><div class="stat-sub" id="st-month-reqs-sub"></div></div>
+        <div class="card stat"><div class="stat-label">本月 请求</div><div class="stat-value" id="st-month-reqs">—</div><div class="stat-sub" id="st-month-err-sub"></div></div>
+        <div class="card stat"><div class="stat-label">历史 TOKENS</div><div class="stat-value" id="st-all-tokens">—</div><div class="stat-sub" id="st-all-reqs-sub"></div></div>
+        <div class="card stat"><div class="stat-label">历史 请求</div><div class="stat-value" id="st-all-reqs">—</div><div class="stat-sub" id="st-all-err-sub"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>TOKEN 使用量 · 近 14 天 <span class="muted">点击柱条按小时下钻</span></h2>
+          <div class="legend"><span><i class="lg lg-prompt"></i>Prompt</span><span><i class="lg lg-comp"></i>Completion</span></div>
+        </div>
+        <canvas id="usage-chart"></canvas>
+      </div>
+
+      <div class="card hidden" id="hour-card">
+        <div class="card-head">
+          <h2 id="hour-title">小时分布</h2>
+          <button class="btn secondary" id="hour-close">← 返回按天</button>
+        </div>
+        <canvas id="hour-chart"></canvas>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>按模型统计 · 近 14 天</h2>
+          <button class="btn ghost danger" id="usage-reset">⟲ 重置统计</button>
+        </div>
+        <table class="table" id="model-table">
+          <thead><tr><th>模型</th><th>Prompt</th><th>Completion</th><th>合计</th><th>请求</th><th>错误</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- ============ 代理设置 ============ -->
+    <section id="page-proxy" class="page hidden">
+      <h1><span class="h1-accent">PROXY</span> 代理设置</h1>
+
+      <div class="card form">
+        <div class="card-head"><h2>上游与转发</h2><span class="muted">本地请求 → 监听端口 → 上游地址</span></div>
+        <div class="field">
+          <label>上游地址 BASE URL</label>
+          <input id="f-url" type="text" placeholder="https://api.openai.com/v1">
+          <div class="hint">OpenAI 兼容接口前缀，客户端请求 /v1/chat/completions 将转发到此地址</div>
+        </div>
+        <div class="field">
+          <label>BEARER KEY</label>
+          <input id="f-key" type="password" placeholder="sk-..." autocomplete="off">
+          <div class="hint" id="key-hint"></div>
+        </div>
+        <div class="field row">
+          <div class="toggle-field">
+            <label>校验 SSL 证书</label>
+            <div class="hint">关闭后允许连接自签名 / 证书异常的上游（disable 证书）</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="f-verify" checked><span class="slider"></span></label>
+        </div>
+        <div class="field grid2">
+          <div>
+            <label>超时（秒）</label>
+            <input id="f-timeout" type="number" min="1" step="1">
+          </div>
+          <div>
+            <label>模型覆盖（可选）</label>
+            <input id="f-model" type="text" placeholder="留空 = 透传客户端 model">
+          </div>
+        </div>
+        <div class="field grid2">
+          <div>
+            <label>报文缓存上限（条）</label>
+            <input id="f-cache" type="number" min="1" max="500">
+            <div class="hint">保留最近 N 次请求/响应，用于排查报错</div>
+          </div>
+          <div>
+            <label>报文截断大小（字节）</label>
+            <input id="f-trunc" type="number" min="4096" step="4096">
+            <div class="hint">单份请求/响应体最多保留的字节数</div>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn" id="save-config">保存配置（即时生效）</button>
+          <span class="saved-note">加密存储 · 无明文落盘</span>
+        </div>
+      </div>
+
+      <div class="card form">
+        <div class="card-head"><h2>监听设置</h2><span class="muted">修改端口将自动重启服务并跳转</span></div>
+        <div class="field grid2">
+          <div>
+            <label>监听地址 HOST</label>
+            <input id="f-host" type="text" placeholder="127.0.0.1">
+          </div>
+          <div>
+            <label>监听端口 PORT</label>
+            <input id="f-port" type="number" min="1" max="65535">
+          </div>
+        </div>
+        <div class="hint">本地软件请求通过此端口进入 ai_proxy，再转发到上游。命令行 --port / --host 启动时优先生效。</div>
+        <div class="actions"><button class="btn" id="save-listen">保存监听设置</button></div>
+      </div>
+
+      <div class="card form">
+        <div class="card-head"><h2>配置验证 · 手动请求测试</h2><span class="muted">按当前配置向上游发送 OpenAI 格式请求</span></div>
+        <div id="probe-target" class="probe-target">—</div>
+        <h4>Request Header（Key 已加密展示）</h4>
+        <pre class="code" id="probe-headers">—</pre>
+        <h4>Request Body（可编辑 JSON）</h4>
+        <textarea id="probe-body" class="code ta" rows="8" spellcheck="false"></textarea>
+        <div class="actions">
+          <button class="btn" id="probe-send">▶ 发送测试</button>
+          <button class="btn secondary" id="probe-reset">使用示例</button>
+          <span class="saved-note" id="probe-note"></span>
+        </div>
+        <div id="probe-result" class="probe-result hidden"></div>
+      </div>
+    </section>
+
+    <!-- ============ MCP 服务 ============ -->
+    <section id="page-mcp" class="page hidden">
+      <h1><span class="h1-accent">MCP</span> 服务 <span class="muted" id="mcp-count"></span></h1>
+      <div id="mcp-list"></div>
+      <div class="card form">
+        <div class="card-head">
+          <h2>添加 MCP 服务</h2>
+          <span class="muted">填写现有 MCP 的 Python 文件即可，自动用 uvicorn 拉起</span>
+        </div>
+        <div class="field grid2">
+          <div><label>名称</label><input id="m-name" type="text" placeholder="my-mcp"></div>
+          <div>
+            <label>MCP PYTHON 文件（推荐）</label>
+            <input id="m-file" type="text" placeholder="D:/my_tools/mcp_server.py">
+            <div class="hint">自动组装：python -m uvicorn &lt;文件&gt;:&lt;属性&gt; --host 127.0.0.1 --port &lt;端口&gt;，在文件所在目录启动</div>
+          </div>
+        </div>
+        <div class="field grid3">
+          <div>
+            <label>UVICORN 属性</label>
+            <input id="m-attr" type="text" value="app">
+            <div class="hint">FastMCP 可填 mcp.streamable_http_app() 的返回变量</div>
+          </div>
+          <div>
+            <label>端口</label>
+            <input id="m-port" type="number" placeholder="8765">
+            <div class="hint">file 模式必填；同时用于健康检查</div>
+          </div>
+          <div>
+            <label>日志条数（保留最近 N 条）</label>
+            <input id="m-loglines" type="number" min="10" max="5000" value="200">
+          </div>
+        </div>
+        <div class="field">
+          <label>自定义启动命令（文件留空时使用）</label>
+          <input id="m-cmd" type="text" placeholder="uvicorn my_mcp:app --host 127.0.0.1 --port 8765">
+        </div>
+        <div class="field row">
+          <div class="toggle-field">
+            <label>随 ai_proxy 启动</label>
+            <div class="hint">下次 ai_proxy 启动时自动拉起该服务</div>
+          </div>
+          <label class="switch"><input type="checkbox" id="m-enabled"><span class="slider"></span></label>
+        </div>
+        <div class="actions"><button class="btn" id="mcp-add">+ 添加服务</button></div>
+      </div>
+    </section>
+
+    <!-- ============ 报文缓存 ============ -->
+    <section id="page-cache" class="page hidden">
+      <h1><span class="h1-accent">CACHE</span> 报文缓存 <span class="muted" id="cache-count"></span></h1>
+      <div class="card">
+        <div class="card-head">
+          <h2>最近请求 / 响应</h2>
+          <button class="btn ghost danger" id="cache-clear">✕ 清空缓存</button>
+        </div>
+        <table class="table">
+          <thead><tr><th>时间</th><th>请求</th><th>状态</th><th>模式</th><th>模型</th><th>Token (P/C)</th><th>耗时</th><th></th></tr></thead>
+          <tbody id="cache-tbody"></tbody>
+        </table>
+      </div>
+      <p class="muted note">点击任意一行查看完整请求头 / 请求体 / 响应体（Bearer Key 已加密展示）。</p>
+    </section>
+
+    <!-- ============ 错误分析 ============ -->
+    <section id="page-errors" class="page hidden">
+      <h1><span class="h1-accent">ERRORS</span> 错误分析</h1>
+      <div class="chips" id="err-stats"></div>
+      <div class="tags" id="err-paths"></div>
+      <div class="card">
+        <div class="card-head"><h2>最近错误（上游错误原样透传至下游）</h2></div>
+        <table class="table">
+          <thead><tr><th>时间</th><th>路径</th><th>状态</th><th>模型</th><th>耗时</th><th>错误摘要</th></tr></thead>
+          <tbody id="err-tbody"></tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+</div>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

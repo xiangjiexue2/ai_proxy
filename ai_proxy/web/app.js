@@ -1,0 +1,568 @@
+"use strict";
+
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => Array.from(el.querySelectorAll(s));
+
+let currentPage = "overview";
+
+/* ================= 基础工具 ================= */
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]
+  ));
+}
+function setText(sel, v) { const el = $(sel); if (el) el.textContent = v; }
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  if (!res.ok) {
+    let msg = "HTTP " + res.status;
+    try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
+    throw new Error(typeof msg === "string" ? msg : "HTTP " + msg);
+  }
+  return res.json();
+}
+
+let toastTimer = null;
+function toast(msg, ok = true) {
+  const el = $("#toast");
+  el.textContent = msg;
+  el.className = "show" + (ok ? "" : " err");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.className = ""; }, 2800);
+}
+
+function fmtTime(ts) {
+  if (!ts) return "—";
+  const d = new Date(ts * 1000);
+  const p = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " +
+    p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+function fmtNum(n) { return n == null ? "—" : Number(n).toLocaleString(); }
+function shortNum(v) {
+  if (v >= 1e6) return (v / 1e6).toFixed(1) + "M";
+  if (v >= 1e3) return (v / 1e3).toFixed(1) + "k";
+  return String(Math.round(v));
+}
+
+/* ================= 页面切换 ================= */
+
+$$("nav a").forEach(a => {
+  a.addEventListener("click", () => {
+    $$("nav a").forEach(x => x.classList.remove("active"));
+    a.classList.add("active");
+    $$(".page").forEach(p => p.classList.add("hidden"));
+    currentPage = a.dataset.page;
+    $("#page-" + currentPage).classList.remove("hidden");
+    refreshPage(currentPage);
+  });
+});
+
+function refreshPage(page) {
+  if (page === "overview") loadOverview();
+  else if (page === "proxy") { loadConfigForm(); loadProbe(); }
+  else if (page === "mcp") loadMcp();
+  else if (page === "cache") loadCache();
+  else if (page === "errors") loadErrors();
+}
+
+/* ================= 概览 ================= */
+
+async function loadOverview() {
+  try {
+    const u = await api("/api/usage?days=14");
+    const today = u.days[u.days.length - 1];
+    setText("#st-today-tokens", fmtNum(today.total_tokens));
+    setText("#st-today-reqs", fmtNum(today.requests));
+    setText("#st-today-reqs-sub", "错误 " + fmtNum(today.errors) + " 次");
+    setText("#st-today-err-sub", "P " + shortNum(today.prompt_tokens) + " / C " + shortNum(today.completion_tokens));
+    setText("#st-month-tokens", fmtNum(u.month.total_tokens));
+    setText("#st-month-reqs", fmtNum(u.month.requests));
+    setText("#st-month-reqs-sub", "错误 " + fmtNum(u.month.errors) + " 次");
+    setText("#st-month-err-sub", "本月累计");
+    setText("#st-all-tokens", fmtNum(u.all.total_tokens));
+    setText("#st-all-reqs", fmtNum(u.all.requests));
+    setText("#st-all-reqs-sub", "错误 " + fmtNum(u.all.errors) + " 次");
+    setText("#st-all-err-sub", "历史累计");
+
+    drawChart($("#usage-chart"), u.days, "daily");
+    if (drillDate) drawChart($("#usage-chart"), u.days, "daily", drillDate);
+
+    const tb = $("#model-table tbody");
+    tb.innerHTML = "";
+    for (const m of u.by_model) {
+      const tr = document.createElement("tr");
+      tr.innerHTML =
+        `<td class="mono">${esc(m.model)}</td><td>${fmtNum(m.prompt_tokens)}</td>` +
+        `<td>${fmtNum(m.completion_tokens)}</td><td>${fmtNum(m.prompt_tokens + m.completion_tokens)}</td>` +
+        `<td>${fmtNum(m.requests)}</td><td>${fmtNum(m.errors)}</td>`;
+      tb.appendChild(tr);
+    }
+    if (!u.by_model.length) tb.innerHTML = '<tr><td colspan="6" class="muted center">暂无用量数据</td></tr>';
+  } catch (e) { toast("加载用量失败: " + e.message, false); }
+}
+
+function niceMax(v) {
+  if (v <= 0) return 1;
+  const p = Math.pow(10, Math.floor(Math.log10(v)));
+  for (const m of [1, 2, 5, 10]) if (v <= m * p) return m * p;
+  return 10 * p;
+}
+
+/* 图表：返回柱条几何信息用于点击下钻 */
+function drawChart(canvas, data, mode, activeDay) {
+  if (!canvas) return [];
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 640;
+  const H = canvas.clientHeight || 240;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const isDay = mode === "daily";
+  const labels = isDay ? data.map(d => d.day.slice(5)) : data.map(d => d.hour + "时");
+  const padL = 54, padR = 10, padT = 16, padB = 28;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const top = niceMax(Math.max(1, ...data.map(d => d.total_tokens)));
+
+  ctx.font = "10.5px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + ch - (ch * i) / 4;
+    ctx.strokeStyle = "rgba(56,189,248,.08)";
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = "#5d6b84";
+    ctx.textAlign = "left";
+    ctx.fillText(shortNum((top * i) / 4), 8, y);
+  }
+
+  const n = data.length;
+  const slot = cw / n;
+  const bw = Math.min(34, slot * 0.56);
+  const geom = [];
+  data.forEach((d, i) => {
+    const x = padL + slot * (i + 0.5) - bw / 2;
+    const hp = (d.prompt_tokens / top) * ch;
+    const hc = (d.completion_tokens / top) * ch;
+    const active = isDay && activeDay && data[i] && d.day === activeDay;
+    let y = padT + ch;
+    ctx.fillStyle = active ? "#67e8f9" : "#22d3ee";
+    if (active) { ctx.shadowColor = "rgba(34,211,238,.8)"; ctx.shadowBlur = 14; }
+    y -= hp; ctx.fillRect(x, y, bw, d.prompt_tokens > 0 ? Math.max(hp, 1) : 0);
+    ctx.fillStyle = active ? "#93c5fd" : "#60a5fa";
+    y -= hc; ctx.fillRect(x, y, bw, d.completion_tokens > 0 ? Math.max(hc, 1) : 0);
+    ctx.shadowBlur = 0;
+    if (active) {
+      ctx.strokeStyle = "rgba(34,211,238,.5)";
+      ctx.strokeRect(x - 3, padT, bw + 6, ch);
+    }
+    const showLabel = isDay ? (i % 2 === 1) : (i % 3 === 0);
+    if (showLabel) {
+      ctx.fillStyle = active ? "#67e8f9" : "#5d6b84";
+      ctx.textAlign = "center";
+      ctx.fillText(labels[i], x + bw / 2, H - 10);
+    }
+    geom.push({ x0: padL + slot * i, x1: padL + slot * (i + 1), day: isDay ? d.day : null });
+  });
+  return geom;
+}
+
+/* ---- 小时下钻 ---- */
+let drillDate = null;
+let dailyGeom = [];
+
+async function openHour(day) {
+  drillDate = day;
+  try {
+    const d = await api("/api/usage/hour?day=" + day);
+    const h = d.hours;
+    const tot = h.reduce((s, x) => s + x.prompt_tokens + x.completion_tokens, 0);
+    const reqs = h.reduce((s, x) => s + x.requests, 0);
+    setText("#hour-title", day + " · 小时分布　总 " + fmtNum(tot) + " tokens / " + reqs + " 请求");
+    $("#hour-card").classList.remove("hidden");
+    drawChart($("#hour-chart"), h, "hour");
+    drawChart($("#usage-chart"), null, "daily", drillDate);
+  } catch (e) { toast("加载小时数据失败: " + e.message, false); }
+}
+function closeHour() {
+  drillDate = null;
+  $("#hour-card").classList.add("hidden");
+  loadOverview();
+}
+$("#usage-chart").addEventListener("click", ev => {
+  const r = ev.target.getBoundingClientRect();
+  const x = ev.clientX - r.left;
+  const hit = dailyGeom.find(b => x >= b.x0 && x < b.x1 && b.day);
+  if (!hit) return;
+  if (drillDate === hit.day) closeHour();
+  else openHour(hit.day);
+});
+$("#hour-close").addEventListener("click", closeHour);
+
+$("#usage-reset").addEventListener("click", async () => {
+  if (!confirm("重置全部用量统计（今日 / 本月 / 历史 / 小时明细）？此操作不可恢复。")) return;
+  try {
+    await api("/api/usage/reset", { method: "POST" });
+    closeHourSilent();
+    toast("统计已重置");
+    loadOverview();
+  } catch (e) { toast(e.message, false); }
+});
+function closeHourSilent() {
+  drillDate = null;
+  $("#hour-card").classList.add("hidden");
+}
+
+/* ================= 代理设置 ================= */
+
+async function loadConfigForm() {
+  try {
+    const c = await api("/api/config");
+    $("#f-url").value = c.proxy.upstream_base_url;
+    $("#f-key").value = c.proxy.upstream_api_key_masked;
+    $("#f-verify").checked = c.proxy.verify_ssl;
+    $("#f-timeout").value = c.proxy.timeout_seconds;
+    $("#f-model").value = c.proxy.model_override;
+    $("#f-cache").value = c.proxy.max_cache_entries;
+    $("#f-trunc").value = c.proxy.body_truncate_bytes;
+    $("#key-hint").textContent = c.proxy.has_api_key
+      ? "已配置（加密展示；保持不变则无需重新输入）" : "尚未配置";
+    $("#f-host").value = c.server.listen_host;
+    $("#f-port").value = c.server.listen_port;
+  } catch (e) { toast("加载配置失败: " + e.message, false); }
+}
+
+$("#save-config").addEventListener("click", async () => {
+  const payload = {
+    upstream_base_url: $("#f-url").value.trim(),
+    upstream_api_key: $("#f-key").value.trim(),
+    verify_ssl: $("#f-verify").checked,
+    timeout_seconds: parseFloat($("#f-timeout").value) || 120,
+    model_override: $("#f-model").value.trim(),
+    max_cache_entries: parseInt($("#f-cache").value, 10) || 20,
+    body_truncate_bytes: parseInt($("#f-trunc").value, 10) || 65536,
+  };
+  try {
+    await api("/api/config", { method: "POST", body: JSON.stringify({ proxy: payload }) });
+    toast("已保存，即时生效");
+  } catch (e) { toast("保存失败: " + e.message, false); }
+});
+
+$("#save-listen").addEventListener("click", async () => {
+  const host = $("#f-host").value.trim() || "127.0.0.1";
+  const port = parseInt($("#f-port").value, 10);
+  if (!port || port < 1 || port > 65535) { toast("端口无效", false); return; }
+  const curPort = parseInt($("#f-port").dataset.cur, 10);
+  try {
+    const res = await api("/api/config", { method: "POST",
+      body: JSON.stringify({ listen_host: host, listen_port: port }) });
+    if (res.restarting) {
+      toast("监听端口已变更，服务重启中…");
+      const jumpHost = host === "0.0.0.0" ? "127.0.0.1" : host;
+      setTimeout(() => { location.href = location.protocol + "//" + jumpHost + ":" + res.server.listen_port + "/"; }, 1500);
+    } else {
+      toast("已保存");
+    }
+  } catch (e) { toast("保存失败: " + e.message, false); }
+});
+
+/* ================= 配置验证 / 手动请求测试 ================= */
+
+const PROBE_SAMPLE = {
+  model: "gpt-4o-mini",
+  messages: [{ role: "user", content: "你好，请回复 ok" }],
+  stream: false,
+};
+
+async function loadProbe() {
+  try {
+    const c = await api("/api/config");
+    const base = c.proxy.upstream_base_url;
+    $("#probe-target").textContent = base
+      ? "POST " + base.replace(/\/$/, "") + "/chat/completions"
+      : "未配置上游地址 — 请先在上方填写并保存";
+    $("#probe-headers").textContent =
+      "Content-Type: application/json\n" +
+      "Authorization: Bearer " + (c.proxy.has_api_key ? c.proxy.upstream_api_key_masked : "（未配置）");
+    if (!$("#probe-body").value.trim()) {
+      $("#probe-body").value = JSON.stringify(PROBE_SAMPLE, null, 2);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+$("#probe-reset").addEventListener("click", () => {
+  $("#probe-body").value = JSON.stringify(PROBE_SAMPLE, null, 2);
+  $("#probe-note").textContent = "";
+  $("#probe-result").classList.add("hidden");
+});
+
+$("#probe-send").addEventListener("click", async () => {
+  let body;
+  try { body = JSON.parse($("#probe-body").value); }
+  catch (e) { toast("请求体不是合法 JSON: " + e.message, false); return; }
+  $("#probe-note").textContent = "发送中 …";
+  $("#probe-result").classList.add("hidden");
+  try {
+    const r = await api("/api/probe", { method: "POST",
+      body: JSON.stringify({ body, path: "/chat/completions" }) });
+    const box = $("#probe-result");
+    box.classList.remove("hidden");
+    box.innerHTML =
+      `<div class="meta">` +
+      (r.ok != null ? `<span class="badge ${r.ok ? "green" : "red"}">${r.status != null ? "HTTP " + r.status : (r.ok ? "OK" : "FAIL")}</span>` : "") +
+      (r.latency_ms != null ? `<span class="muted">${r.stream ? "流式" : "一次性"} · ${r.latency_ms} ms${r.lines != null ? " · " + r.lines + " 行 SSE" : ""}</span>` : "") +
+      (r.content_type ? `<span class="muted">${esc(r.content_type)}</span>` : "") +
+      "</div>" +
+      (r.error ? `<div class="errbox">⚠ 连接/超时错误<pre class="code">${esc(r.error)}</pre></div>` : "") +
+      (r.body ? "<h4>响应体</h4><pre class=\"code\">" + esc(r.body) + "</pre>" : "");
+  } catch (e) { toast(e.message, false); }
+  $("#probe-note").textContent = "";
+});
+
+/* ================= MCP 服务 ================= */
+
+async function loadMcp() {
+  try {
+    const { items } = await api("/api/mcp");
+    const wrap = $("#mcp-list");
+    wrap.innerHTML = "";
+    setText("#mcp-count", items.length ? items.length + " 个服务 · 可并发运行" : "");
+    if (!items.length) {
+      wrap.innerHTML = '<div class="card empty">还没有 MCP 服务。在下方添加一个——直接填写现有 MCP 的 Python 文件路径即可。</div>';
+    }
+    for (const s of items) wrap.appendChild(mcpCard(s));
+  } catch (e) { toast("加载 MCP 服务失败: " + e.message, false); }
+}
+
+function mcpCard(s) {
+  const el = document.createElement("div");
+  el.className = "card mcp-card";
+  let dot = "gray", st = "STOPPED";
+  if (s.status === "running") {
+    dot = s.healthy ? "green" : "amber";
+    st = s.healthy ? "RUNNING · PORT OK" : "RUNNING · PORT DOWN";
+  } else if (s.status.startsWith("exited")) {
+    dot = "red";
+    st = "EXITED" + (s.exit_code != null ? " (" + s.exit_code + ")" : "");
+  }
+  const running = s.status === "running";
+  el.innerHTML =
+    '<div class="mcp-head">' +
+    `<span class="dot ${dot}"></span>` +
+    '<div class="mcp-title">' +
+    `<div class="mcp-name">${esc(s.name)}<span class="mcp-status muted">${esc(st)}</span></div>` +
+    `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
+    "</div>" +
+    '<div class="mcp-actions">' +
+    (running
+      ? '<button class="btn secondary" data-act="stop">停止</button>' +
+        '<button class="btn ghost" data-act="restart">⟳ 重启</button>'
+      : '<button class="btn" data-act="start">启动</button>') +
+    '<button class="btn ghost" data-act="log">日志</button>' +
+    '<button class="btn ghost danger" data-act="del">删除</button>' +
+    "</div></div>" +
+    '<div class="mcp-log hidden"><pre>（暂无输出）</pre></div>';
+  const act = name => el.querySelector('[data-act="' + name + '"]');
+  act("start").onclick = null;
+  const bStart = act("start"), bStop = act("stop"), bRestart = act("restart");
+  if (bStart) bStart.onclick = async () => {
+    try { await api(`/api/mcp/${s.id}/start`, { method: "POST" }); toast("已启动"); loadMcp(); }
+    catch (e) { toast(e.message, false); }
+  };
+  if (bStop) bStop.onclick = async () => {
+    try { await api(`/api/mcp/${s.id}/stop`, { method: "POST" }); toast("已停止"); loadMcp(); }
+    catch (e) { toast(e.message, false); }
+  };
+  if (bRestart) bRestart.onclick = async () => {
+    try { await api(`/api/mcp/${s.id}/restart`, { method: "POST" }); toast("已重启"); loadMcp(); }
+    catch (e) { toast(e.message, false); }
+  };
+  act("log").onclick = async () => {
+    const box = el.querySelector(".mcp-log");
+    box.classList.toggle("hidden");
+    if (!box.classList.contains("hidden")) {
+      const { items } = await api("/api/mcp");
+      const cur = items.find(x => x.id === s.id);
+      box.querySelector("pre").textContent = (cur && cur.log) || "（暂无输出）";
+    }
+  };
+  act("del").onclick = async () => {
+    if (!confirm(`确定删除服务「${s.name}」？`)) return;
+    try { await api(`/api/mcp/${s.id}`, { method: "DELETE" }); toast("已删除"); loadMcp(); }
+    catch (e) { toast(e.message, false); }
+  };
+  return el;
+}
+
+$("#mcp-add").addEventListener("click", async () => {
+  const payload = {
+    name: $("#m-name").value.trim(),
+    file: $("#m-file").value.trim(),
+    command: $("#m-cmd").value.trim(),
+    attr: $("#m-attr").value.trim() || "app",
+    port: $("#m-port").value.trim(),
+    log_lines: parseInt($("#m-loglines").value, 10) || 200,
+    enabled: $("#m-enabled").checked,
+  };
+  if (!payload.name) { toast("请填写名称", false); return; }
+  if (!payload.file && !payload.command) { toast("请填写 Python 文件或启动命令", false); return; }
+  try {
+    await api("/api/mcp", { method: "POST", body: JSON.stringify(payload) });
+    $("#m-name").value = ""; $("#m-file").value = "";
+    $("#m-cmd").value = ""; $("#m-port").value = ""; $("#m-enabled").checked = false;
+    toast("已添加" + (payload.enabled ? " 并启动" : ""));
+    loadMcp();
+  } catch (e) { toast(e.message, false); }
+});
+
+/* ================= 报文缓存 ================= */
+
+async function loadCache() {
+  try {
+    const { items, count } = await api("/api/cache?limit=100");
+    setText("#cache-count", "共 " + count + " 条（按上限自动裁剪）");
+    const tb = $("#cache-tbody");
+    tb.innerHTML = "";
+    for (const it of items) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      const tok = (it.prompt_tokens != null && it.completion_tokens != null)
+        ? fmtNum(it.prompt_tokens) + " / " + fmtNum(it.completion_tokens) : "—";
+      const badge = it.status == null
+        ? '<span class="badge gray">—</span>'
+        : `<span class="badge ${it.status >= 400 ? "red" : "green"}">${it.status}</span>`;
+      tr.innerHTML =
+        `<td>${fmtTime(it.ts)}</td>` +
+        `<td class="mono path">${esc(it.method)} ${esc(it.path)}</td>` +
+        `<td>${badge}</td>` +
+        `<td>${it.is_stream ? "流式" : "一次性"}</td>` +
+        `<td class="mono">${esc(it.model || "")}</td>` +
+        `<td>${tok}</td>` +
+        `<td>${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
+        `<td>${it.error ? '<span class="warn">⚠ 出错</span>' : ""}</td>`;
+      tr.onclick = () => showCacheDetail(it.id);
+      tb.appendChild(tr);
+    }
+    if (!items.length) tb.innerHTML = '<tr><td colspan="8" class="muted center">暂无缓存记录</td></tr>';
+  } catch (e) { toast("加载缓存失败: " + e.message, false); }
+}
+
+let detailId = null;
+async function showCacheDetail(id) {
+  try {
+    const d = await api("/api/cache/" + id);
+    detailId = id;
+    const badge = d.status == null ? "gray" : (d.status >= 400 ? "red" : "green");
+    openModal(
+      `<div class="meta">` +
+      (d.status != null ? `<span class="badge ${badge}">HTTP ${d.status}</span>` : "") +
+      `<span class="mono">${esc(d.method)} ${esc(d.path)}</span>` +
+      `<span class="muted">${fmtTime(d.ts)}</span>` +
+      `<span class="muted">${d.is_stream ? "流式响应" : "一次性响应"}${d.latency_ms != null ? " · " + d.latency_ms + " ms" : ""}</span>` +
+      "</div>" +
+      (d.error ? `<div class="errbox">⚠ 错误信息（上游错误原样透传）<pre class="code">${esc(d.error)}</pre></div>` : "") +
+      "<h4>Request Headers（Key 已加密展示）</h4><pre class=\"code\">" + esc(d.request_headers || "") + "</pre>" +
+      "<h4>Request Body</h4><pre class=\"code\">" + esc(d.request_body || "") + "</pre>" +
+      "<h4>Response Body</h4><pre class=\"code\">" + esc(d.response_body || "") + "</pre>"
+    );
+  } catch (e) { toast(e.message, false); }
+}
+
+$("#cache-clear").addEventListener("click", async () => {
+  if (!confirm("确定清空全部报文缓存？")) return;
+  try {
+    await api("/api/cache/clear", { method: "POST" });
+    toast("已清空"); loadCache();
+  } catch (e) { toast(e.message, false); }
+});
+
+/* ================= 错误分析 ================= */
+
+async function loadErrors() {
+  try {
+    const { items, stats } = await api("/api/errors?limit=100");
+    $("#err-stats").innerHTML = stats.by_status.length
+      ? stats.by_status.map(s =>
+          `<div class="chip"><b>${s.s === 0 ? "CONNECTION" : "HTTP " + s.s}</b><span>${s.c} 次</span></div>`
+        ).join("")
+      : '<div class="chip"><b>0</b><span>暂无错误</span></div>';
+    $("#err-paths").innerHTML = stats.by_path.length
+      ? stats.by_path.map(p => `<span class="tag">${esc(p.path)} × ${p.c}</span>`).join("")
+      : "";
+    const tb = $("#err-tbody");
+    tb.innerHTML = "";
+    for (const it of items) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      tr.innerHTML =
+        `<td>${fmtTime(it.ts)}</td>` +
+        `<td class="mono path">${esc(it.path)}</td>` +
+        `<td><span class="badge red">${it.status == null ? "—" : it.status}</span></td>` +
+        `<td class="mono">${esc(it.model || "")}</td>` +
+        `<td>${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
+        `<td class="err-preview">${esc((it.error || "").slice(0, 90))}</td>`;
+      tr.onclick = () => showCacheDetail(it.id);
+      tb.appendChild(tr);
+    }
+    if (!items.length) tb.innerHTML = '<tr><td colspan="6" class="muted center">没有错误记录</td></tr>';
+  } catch (e) { toast("加载错误失败: " + e.message, false); }
+}
+
+/* ================= 模态框 ================= */
+
+function openModal(html) {
+  let m = $("#modal");
+  if (!m) {
+    m = document.createElement("div");
+    m.id = "modal";
+    m.innerHTML =
+      '<div class="modal-mask"></div>' +
+      '<div class="modal-card"><button class="modal-x">✕</button><div class="modal-body"></div></div>';
+    document.body.appendChild(m);
+    m.querySelector(".modal-mask").onclick = closeModal;
+    m.querySelector(".modal-x").onclick = closeModal;
+  }
+  m.querySelector(".modal-body").innerHTML =
+    html + '<div class="modal-foot"><button class="btn secondary" id="detail-del">删除此条</button></div>';
+  m.classList.add("show");
+  const del = $("#detail-del");
+  del.onclick = async () => {
+    if (detailId == null) return;
+    try {
+      await api("/api/cache/" + detailId, { method: "DELETE" });
+      closeModal(); toast("已删除");
+      if (currentPage === "cache") loadCache();
+      if (currentPage === "errors") loadErrors();
+    } catch (e) { toast(e.message, false); }
+  };
+}
+function closeModal() {
+  const m = $("#modal");
+  if (m) m.classList.remove("show");
+}
+
+/* ================= 侧栏信息 + 自动刷新 ================= */
+
+async function loadServerInfo() {
+  try {
+    const c = await api("/api/config");
+    setText("#port-info", "PORT " + location.port);
+    const dir = c.server.data_dir.replace(/[\\/]+/g, "/").split("/");
+    setText("#server-info", "v" + c.server.version + " · " + dir.slice(-2).join("/"));
+  } catch (e) { /* ignore */ }
+}
+
+setInterval(() => {
+  if (document.hidden) return;
+  if (currentPage === "overview") loadOverview();
+  else if (currentPage === "mcp") loadMcp();
+  else if (currentPage === "cache") loadCache();
+  else if (currentPage === "errors") loadErrors();
+}, 30000);
+
+loadServerInfo();
+refreshPage("overview");

@@ -1,0 +1,197 @@
+"""加密配置存储。
+
+配置在内存中以 JSON 结构存在；落盘时仅以加密形式写入
+``data/config.enc``（Fernet = AES-128-CBC + HMAC-SHA256）。
+密钥文件 ``data/key.key`` 首次运行时生成并设置 0600 权限。
+任何敏感信息（如 Bearer Key）都不会以明文 txt/json 形式持久化。
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+from dataclasses import dataclass, field, asdict
+from pathlib import Path
+from typing import Any
+
+from cryptography.fernet import Fernet
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8700
+
+
+@dataclass
+class ProxyConfig:
+    upstream_base_url: str = ""      # 例如 https://api.openai.com/v1
+    upstream_api_key: str = ""       # 上游 Bearer Key
+    verify_ssl: bool = True          # False = 禁用证书校验
+    timeout_seconds: float = 120.0
+    model_override: str = ""         # 非空时替换请求中的 model
+    max_cache_entries: int = 20      # 报文缓存上限（条）
+    body_truncate_bytes: int = 65536  # 单份报文最大保留字节数
+
+
+@dataclass
+class McpService:
+    id: str
+    name: str
+    file: str = ""           # 现有 MCP Python 文件路径（优先，自动用 uvicorn 拉起）
+    command: str = ""        # file 为空时的自定义启动命令
+    attr: str = "app"        # uvicorn 目标属性（file 模式用）
+    port: int | None = None  # 服务端口（用于健康检查）
+    enabled: bool = False    # 随 ai_proxy 启动
+    log_lines: int = 200     # 日志保留最近 N 条
+
+
+@dataclass
+class AppConfig:
+    proxy: ProxyConfig = field(default_factory=ProxyConfig)
+    listen_host: str = ""            # 空 = 127.0.0.1
+    listen_port: int = 0             # 0 = 8700
+    mcp_services: list[McpService] = field(default_factory=list)
+
+
+def _encode_config(cfg: AppConfig) -> dict[str, Any]:
+    return asdict(cfg)
+
+
+def _decode_config(data: dict[str, Any]) -> AppConfig:
+    p = data.get("proxy", {}) or {}
+    proxy = ProxyConfig(
+        upstream_base_url=str(p.get("upstream_base_url", "")),
+        upstream_api_key=str(p.get("upstream_api_key", "")),
+        verify_ssl=bool(p.get("verify_ssl", True)),
+        timeout_seconds=float(p.get("timeout_seconds", 120.0)),
+        model_override=str(p.get("model_override", "")),
+        max_cache_entries=max(1, int(p.get("max_cache_entries", 20))),
+        body_truncate_bytes=max(4096, int(p.get("body_truncate_bytes", 65536))),
+    )
+    services: list[McpService] = []
+    for s in data.get("mcp_services", []) or []:
+        port = s.get("port")
+        services.append(
+            McpService(
+                id=str(s.get("id", "")),
+                name=str(s.get("name", "")),
+                file=str(s.get("file", "")),
+                command=str(s.get("command", "")),
+                attr=str(s.get("attr", "app") or "app"),
+                port=(int(port) if port not in (None, "") else None),
+                enabled=bool(s.get("enabled", False)),
+                log_lines=max(10, min(5000, int(s.get("log_lines", 200) or 200))),
+            )
+        )
+    return AppConfig(
+        proxy=proxy,
+        listen_host=str(data.get("listen_host", "")),
+        listen_port=int(data.get("listen_port", 0) or 0),
+        mcp_services=services,
+    )
+
+
+def mask_key(key: str) -> str:
+    """脱敏展示：只保留首尾各 4 位（前端不出现真实 Key）。"""
+    if not key:
+        return ""
+    if len(key) <= 8:
+        return "*" * len(key)
+    return key[:4] + "*" * min(len(key) - 8, 24) + key[-4:]
+
+
+class ConfigStore:
+    """持有运行中的 AppConfig，并以加密方式持久化。"""
+
+    def __init__(self, data_dir: str | Path):
+        self.data_dir = Path(data_dir)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._fernet = self._load_or_create_key()
+        self.config: AppConfig = self._load_config()
+
+    # ---------- 密钥 ----------
+    def _load_or_create_key(self) -> Fernet:
+        key_path = self.data_dir / "key.key"
+        if key_path.exists():
+            return Fernet(key_path.read_bytes().strip())
+        raw = Fernet.generate_key()
+        fd = os.open(str(key_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+        try:
+            os.chmod(str(key_path), 0o600)
+        except OSError:
+            pass
+        return Fernet(raw)
+
+    # ---------- 持久化 ----------
+    def _load_config(self) -> AppConfig:
+        enc_path = self.data_dir / "config.enc"
+        if not enc_path.exists():
+            return AppConfig()
+        try:
+            data = json.loads(self._fernet.decrypt(enc_path.read_bytes()))
+            return _decode_config(data)
+        except Exception:
+            # 无法解密/已损坏：留档后从干净配置重新开始
+            try:
+                enc_path.replace(self.data_dir / "config.enc.corrupt")
+            except OSError:
+                pass
+            return AppConfig()
+
+    def save(self) -> None:
+        with self._lock:
+            blob = self._fernet.encrypt(
+                json.dumps(_encode_config(self.config), ensure_ascii=False).encode("utf-8")
+            )
+            fd, tmp = tempfile.mkstemp(dir=str(self.data_dir), prefix=".config.", suffix=".tmp")
+            try:
+                with os.fdopen(fd, "wb") as f:
+                    f.write(blob)
+                os.replace(tmp, str(self.data_dir / "config.enc"))
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+
+    # ---------- 运行时修改 ----------
+    def update_proxy(self, data: dict[str, Any]) -> ProxyConfig:
+        """应用部分更新（仅白名单字段），保存前调用 save()。"""
+        p = self.config.proxy
+        if "upstream_base_url" in data:
+            p.upstream_base_url = str(data["upstream_base_url"]).strip()
+        if "upstream_api_key" in data:
+            p.upstream_api_key = str(data["upstream_api_key"]).strip()
+        if "verify_ssl" in data:
+            p.verify_ssl = bool(data["verify_ssl"])
+        if "timeout_seconds" in data:
+            p.timeout_seconds = max(1.0, float(data["timeout_seconds"]))
+        if "model_override" in data:
+            p.model_override = str(data["model_override"]).strip()
+        if "max_cache_entries" in data:
+            p.max_cache_entries = max(1, min(500, int(data["max_cache_entries"])))
+        if "body_truncate_bytes" in data:
+            p.body_truncate_bytes = max(4096, min(10 * 1024 * 1024, int(data["body_truncate_bytes"])))
+        return p
+
+    def update_server(self, data: dict[str, Any]) -> None:
+        """更新监听地址/端口（变更后由调用方触发重启）。"""
+        c = self.config
+        if "listen_host" in data:
+            c.listen_host = str(data["listen_host"]).strip()
+        if "listen_port" in data:
+            try:
+                port = int(data["listen_port"])
+            except (TypeError, ValueError):
+                return
+            if 1 <= port <= 65535:
+                c.listen_port = port
+
+    def get_service(self, svc_id: str) -> McpService | None:
+        for s in self.config.mcp_services:
+            if s.id == svc_id:
+                return s
+        return None
