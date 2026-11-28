@@ -53,7 +53,7 @@ class McpManager:
             py = resolve_python(self.cfg.config.venv_python) or sys.executable
             args = [
                 py, "-m", "uvicorn", f"{module}:{svc.attr}",
-                "--host", "127.0.0.1", "--port", str(svc.port),
+                "--host", svc.host, "--port", str(svc.port),
             ]
             return args, os.path.dirname(file_path)
         cmd = svc.command.strip()
@@ -82,7 +82,7 @@ class McpManager:
             item = {
                 "id": s.id, "name": s.name, "file": s.file,
                 "command": s.command, "attr": s.attr, "port": s.port,
-                "proxy_port": s.proxy_port,
+                "host": s.host, "proxy_port": s.proxy_port,
                 "enabled": s.enabled, "log_lines": s.log_lines,
                 "status": status, "healthy": healthy,
                 "log": "", "started_at": None, "exit_code": None,

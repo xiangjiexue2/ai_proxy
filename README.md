@@ -69,7 +69,7 @@ python3 -m venv .venv
 
 ## MCP 服务（直接调用现有文件）
 
-「MCP 服务」页填写**现有 MCP 的 Python 文件绝对路径** + uvicorn 属性 + 端口后，ai_proxy 自动组装并在文件所在目录启动：
+「MCP 服务」页填写**现有 MCP 的 Python 文件绝对路径** + uvicorn 属性 + 端口 + 监听地址（127.0.0.1 仅本机 / 0.0.0.0 局域网可访问）后，ai_proxy 自动组装并在文件所在目录启动：
 
 ```
 <python> -m uvicorn <文件名>:<属性> --host 127.0.0.1 --port <端口>

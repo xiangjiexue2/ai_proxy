@@ -686,6 +686,9 @@ def create_app(data_dir: str | Path) -> Starlette:
         port = int(port) if port not in (None, "") else None
         if file and not port:
             raise HTTPException(400, "file 模式需要指定端口")
+        host = str(data.get("host", "127.0.0.1") or "127.0.0.1")
+        if host not in ("127.0.0.1", "0.0.0.0"):
+            raise HTTPException(400, "host 只能是 127.0.0.1 或 0.0.0.0")
         pport = data.get("proxy_port")
         pport = int(pport) if pport not in (None, "") else 0
         if not (0 <= pport <= 65535):
@@ -694,7 +697,7 @@ def create_app(data_dir: str | Path) -> Starlette:
             raise HTTPException(400, f"MCP 代理端口 {pport} 已被占用")
         svc = McpService(
             id=uuid.uuid4().hex[:12], name=name, file=file, command=command,
-            attr=str(data.get("attr", "app") or "app"), port=port,
+            attr=str(data.get("attr", "app") or "app"), port=port, host=host,
             proxy_port=pport,
             enabled=bool(data.get("enabled", False)),
             log_lines=max(10, min(5000, int(data.get("log_lines", 200) or 200))),
@@ -731,6 +734,11 @@ def create_app(data_dir: str | Path) -> Starlette:
         if "port" in data:
             port = data["port"]
             svc.port = int(port) if port not in (None, "") else None
+        if "host" in data:
+            h = str(data["host"] or "127.0.0.1")
+            if h not in ("127.0.0.1", "0.0.0.0"):
+                raise HTTPException(400, "host 只能是 127.0.0.1 或 0.0.0.0")
+            svc.host = h
         if "proxy_port" in data:
             pport = data["proxy_port"]
             pport = int(pport) if pport not in (None, "") else 0
@@ -754,6 +762,8 @@ def create_app(data_dir: str | Path) -> Starlette:
         svc = config_store.get_service(svc_id)
         if not svc:
             raise HTTPException(404, "服务不存在")
+        if mcp.status_of(svc_id) == "running":
+            raise HTTPException(409, "服务正在运行，请先停止再删除")
         mcp.stop(svc_id)
         config_store.config.mcp_services = [
             s for s in config_store.config.mcp_services if s.id != svc_id

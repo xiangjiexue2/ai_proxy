@@ -401,17 +401,23 @@ $("#probe-send").addEventListener("click", async () => {
 async function refreshSysLine(items) {
   const el = $("#sys-line");
   if (!el) return;
-  if (!items) {
-    try { items = (await api("/api/mcp")).items; } catch (e) { return; }
-  }
   let cls = "", text = "SYSTEM ONLINE";
-  if (items.length) {
+  if (items === undefined) {
+    try {
+      items = (await api("/api/mcp")).items;
+    } catch (e) {
+      items = null; // 后端 API 不可达
+    }
+  }
+  if (items === null) {
+    cls = "red"; text = "SYSTEM OFFLINE";
+  } else if (items.length) {
     const good = items.filter(s => s.status === "running" && s.healthy).length;
     const running = items.filter(s => s.status === "running").length;
     if (good < items.length && good > 0 || (good === 0 && running > 0)) {
       cls = "amber"; text = "PARTIAL ONLINE";
     } else if (good === 0 && running === 0) {
-      cls = "red"; text = "MCP OFFLINE";
+      cls = "red"; text = "SYSTEM OFFLINE";
     }
   }
   el.className = "sys-line" + (cls ? " " + cls : "");
@@ -454,7 +460,7 @@ function mcpCard(s) {
     `<span class="dot ${dot}"></span>` +
     '<div class="mcp-title">' +
     `<div class="mcp-name">${esc(s.name)}<span class="mcp-status muted">${esc(st)}</span></div>` +
-    `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.proxy_port ? "　PROXY : " + s.proxy_port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
+    `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.host === "0.0.0.0" ? "　@0.0.0.0" : ""}${s.proxy_port ? "　PROXY : " + s.proxy_port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
     "</div>" +
     '<div class="mcp-actions">' +
     (running
@@ -503,6 +509,7 @@ $("#mcp-add").addEventListener("click", async () => {
     command: $("#m-cmd").value.trim(),
     attr: $("#m-attr").value.trim() || "app",
     port: $("#m-port").value.trim(),
+    host: $("#m-host").value,
     proxy_port: parseInt($("#m-proxy-port").value, 10) || 0,
     log_lines: parseInt($("#m-loglines").value, 10) || 200,
     enabled: $("#m-enabled").checked,
@@ -513,6 +520,7 @@ $("#mcp-add").addEventListener("click", async () => {
     await api("/api/mcp", { method: "POST", body: JSON.stringify(payload) });
     $("#m-name").value = ""; $("#m-file").value = "";
     $("#m-cmd").value = ""; $("#m-port").value = "";
+    $("#m-host").value = "127.0.0.1";
     $("#m-proxy-port").value = ""; $("#m-enabled").checked = false;
     toast("已添加" + (payload.enabled ? " 并启动" : ""));
     loadMcp();

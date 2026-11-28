@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ai_proxy // 控制台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23dbeafe'/%3E%3Cpath d='M30 66 L50 30 L70 66 M37 54 H63' stroke='%232563eb' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/style.css?v=3">
 </head>
 <body>
 <div class="bg-grid"></div>
@@ -197,6 +197,14 @@
             <div class="hint">file 模式必填；同时用于健康检查</div>
           </div>
           <div>
+            <label>监听地址（host）</label>
+            <select id="m-host" class="filter-select">
+              <option value="127.0.0.1">127.0.0.1（仅本机）</option>
+              <option value="0.0.0.0">0.0.0.0（局域网可访问）</option>
+            </select>
+            <div class="hint">服务监听的网卡地址；选 0.0.0.0 后局域网内其他机器的 MCP 客户端可直连服务端口</div>
+          </div>
+          <div>
             <label>代理端口（可选）</label>
             <input id="m-proxy-port" type="number" min="0" placeholder="0">
             <div class="hint">ai_proxy 监听该端口并转发到上面端口，同时缓存请求/响应报文（在「报文缓存」查看）；0 = 不代理</div>
@@ -266,6 +274,6 @@
   </main>
 </div>
 <div id="toast"></div>
-<script src="/static/app.js"></script>
+<script src="/static/app.js?v=3"></script>
 </body>
 </html>
