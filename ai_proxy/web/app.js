@@ -87,8 +87,12 @@ async function loadOverview() {
     setText("#st-all-reqs-sub", "错误 " + fmtNum(u.all.errors) + " 次");
     setText("#st-all-err-sub", "历史累计");
 
-    drawChart($("#usage-chart"), u.days, "daily");
-    if (drillDate) drawChart($("#usage-chart"), u.days, "daily", drillDate);
+    if (drillDate) {
+      await renderHourView(drillDate);
+    } else {
+      setUsageView("daily");
+      dailyGeom = drawChart($("#usage-chart"), u.days, "daily", null);
+    }
 
     const tb = $("#model-table tbody");
     tb.innerHTML = "";
@@ -133,9 +137,9 @@ function drawChart(canvas, data, mode, activeDay) {
   ctx.textBaseline = "middle";
   for (let i = 0; i <= 4; i++) {
     const y = padT + ch - (ch * i) / 4;
-    ctx.strokeStyle = "rgba(56,189,248,.08)";
+    ctx.strokeStyle = "rgba(37,99,235,.10)";
     ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
-    ctx.fillStyle = "#5d6b84";
+    ctx.fillStyle = "#7d8ca6";
     ctx.textAlign = "left";
     ctx.fillText(shortNum((top * i) / 4), 8, y);
   }
@@ -150,19 +154,19 @@ function drawChart(canvas, data, mode, activeDay) {
     const hc = (d.completion_tokens / top) * ch;
     const active = isDay && activeDay && data[i] && d.day === activeDay;
     let y = padT + ch;
-    ctx.fillStyle = active ? "#67e8f9" : "#22d3ee";
-    if (active) { ctx.shadowColor = "rgba(34,211,238,.8)"; ctx.shadowBlur = 14; }
+    ctx.fillStyle = active ? "#0e7490" : "#0891b2";
+    if (active) { ctx.shadowColor = "rgba(8,145,178,.45)"; ctx.shadowBlur = 12; }
     y -= hp; ctx.fillRect(x, y, bw, d.prompt_tokens > 0 ? Math.max(hp, 1) : 0);
-    ctx.fillStyle = active ? "#93c5fd" : "#60a5fa";
+    ctx.fillStyle = active ? "#1d4ed8" : "#3b82f6";
     y -= hc; ctx.fillRect(x, y, bw, d.completion_tokens > 0 ? Math.max(hc, 1) : 0);
     ctx.shadowBlur = 0;
     if (active) {
-      ctx.strokeStyle = "rgba(34,211,238,.5)";
+      ctx.strokeStyle = "rgba(37,99,235,.5)";
       ctx.strokeRect(x - 3, padT, bw + 6, ch);
     }
     const showLabel = isDay ? (i % 2 === 1) : (i % 3 === 0);
     if (showLabel) {
-      ctx.fillStyle = active ? "#67e8f9" : "#5d6b84";
+      ctx.fillStyle = active ? "#1d4ed8" : "#7d8ca6";
       ctx.textAlign = "center";
       ctx.fillText(labels[i], x + bw / 2, H - 10);
     }
@@ -171,26 +175,42 @@ function drawChart(canvas, data, mode, activeDay) {
   return geom;
 }
 
-/* ---- 小时下钻 ---- */
+/* ---- 小时下钻（与按天视图共用同一卡片，canvas 切换）---- */
 let drillDate = null;
 let dailyGeom = [];
+
+function setUsageView(mode, day, sub) {
+  const daily = mode === "daily";
+  $("#usage-chart").classList.toggle("hidden", !daily);
+  $("#hour-chart").classList.toggle("hidden", daily);
+  $("#hour-close").classList.toggle("hidden", daily);
+  const t = $("#usage-title");
+  if (daily) {
+    t.innerHTML = 'TOKEN 使用量 · 近 14 天 <span class="muted">点击柱条下钻按小时分布</span>';
+  } else {
+    t.innerHTML = esc(day) + " · 小时分布" +
+      (sub ? ' <span class="muted">' + sub + '</span>' : '');
+  }
+}
+
+async function renderHourView(day) {
+  const d = await api("/api/usage/hour?day=" + day);
+  const h = d.hours;
+  const tot = h.reduce((s, x) => s + x.prompt_tokens + x.completion_tokens, 0);
+  const reqs = h.reduce((s, x) => s + x.requests, 0);
+  setUsageView("hour", day, "总 " + fmtNum(tot) + " tokens / " + reqs + " 请求");
+  drawChart($("#hour-chart"), h, "hour");
+}
 
 async function openHour(day) {
   drillDate = day;
   try {
-    const d = await api("/api/usage/hour?day=" + day);
-    const h = d.hours;
-    const tot = h.reduce((s, x) => s + x.prompt_tokens + x.completion_tokens, 0);
-    const reqs = h.reduce((s, x) => s + x.requests, 0);
-    setText("#hour-title", day + " · 小时分布　总 " + fmtNum(tot) + " tokens / " + reqs + " 请求");
-    $("#hour-card").classList.remove("hidden");
-    drawChart($("#hour-chart"), h, "hour");
-    drawChart($("#usage-chart"), null, "daily", drillDate);
+    await renderHourView(day);
   } catch (e) { toast("加载小时数据失败: " + e.message, false); }
 }
 function closeHour() {
   drillDate = null;
-  $("#hour-card").classList.add("hidden");
+  setUsageView("daily");
   loadOverview();
 }
 $("#usage-chart").addEventListener("click", ev => {
@@ -207,15 +227,11 @@ $("#usage-reset").addEventListener("click", async () => {
   if (!confirm("重置全部用量统计（今日 / 本月 / 历史 / 小时明细）？此操作不可恢复。")) return;
   try {
     await api("/api/usage/reset", { method: "POST" });
-    closeHourSilent();
+    drillDate = null;
     toast("统计已重置");
     loadOverview();
   } catch (e) { toast(e.message, false); }
 });
-function closeHourSilent() {
-  drillDate = null;
-  $("#hour-card").classList.add("hidden");
-}
 
 /* ================= 代理设置 ================= */
 
@@ -228,16 +244,16 @@ async function loadConfigForm() {
     $("#f-timeout").value = c.proxy.timeout_seconds;
     $("#f-model").value = c.proxy.model_override;
     $("#f-cache").value = c.proxy.max_cache_entries;
-    $("#f-trunc").value = c.proxy.body_truncate_bytes;
     $("#key-hint").textContent = c.proxy.has_api_key
       ? "已配置（加密展示；保持不变则无需重新输入）" : "尚未配置";
-    $("#f-console-port").value = c.server.console_port;
     $("#f-proxy-port").value = c.server.proxy_listen_port;
     $("#f-venv").value = c.server.venv_python;
   } catch (e) { toast("加载配置失败: " + e.message, false); }
 }
 
 $("#save-config").addEventListener("click", async () => {
+  const pport = parseInt($("#f-proxy-port").value || "0", 10);
+  if (Number.isNaN(pport) || pport < 0 || pport > 65535) { toast("转发端口无效", false); return; }
   const payload = {
     upstream_base_url: $("#f-url").value.trim(),
     upstream_api_key: $("#f-key").value.trim(),
@@ -245,21 +261,11 @@ $("#save-config").addEventListener("click", async () => {
     timeout_seconds: parseFloat($("#f-timeout").value) || 120,
     model_override: $("#f-model").value.trim(),
     max_cache_entries: parseInt($("#f-cache").value, 10) || 20,
-    body_truncate_bytes: parseInt($("#f-trunc").value, 10) || 65536,
   };
   try {
-    await api("/api/config", { method: "POST", body: JSON.stringify({ proxy: payload }) });
-    toast("已保存，即时生效");
-  } catch (e) { toast("保存失败: " + e.message, false); }
-});
-
-$("#save-proxy-port").addEventListener("click", async () => {
-  const pport = parseInt($("#f-proxy-port").value || "0", 10);
-  if (Number.isNaN(pport) || pport < 0 || pport > 65535) { toast("端口无效", false); return; }
-  try {
     await api("/api/config", { method: "POST",
-      body: JSON.stringify({ proxy_listen_port: pport }) });
-    toast("已保存，转发端口即时生效");
+      body: JSON.stringify({ proxy: payload, proxy_listen_port: pport }) });
+    toast("已保存，即时生效");
   } catch (e) { toast("保存失败: " + e.message, false); }
 });
 

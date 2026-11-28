@@ -29,7 +29,6 @@ class ProxyConfig:
     timeout_seconds: float = 120.0
     model_override: str = ""         # 非空时替换请求中的 model
     max_cache_entries: int = 20      # 报文缓存上限（条）
-    body_truncate_bytes: int = 65536  # 单份报文最大保留字节数
 
 
 @dataclass
@@ -65,7 +64,6 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
         timeout_seconds=float(p.get("timeout_seconds", 120.0)),
         model_override=str(p.get("model_override", "")),
         max_cache_entries=max(1, int(p.get("max_cache_entries", 20))),
-        body_truncate_bytes=max(4096, int(p.get("body_truncate_bytes", 65536))),
     )
     services: list[McpService] = []
     for s in data.get("mcp_services", []) or []:
@@ -192,8 +190,6 @@ class ConfigStore:
             p.model_override = str(data["model_override"]).strip()
         if "max_cache_entries" in data:
             p.max_cache_entries = max(1, min(500, int(data["max_cache_entries"])))
-        if "body_truncate_bytes" in data:
-            p.body_truncate_bytes = max(4096, min(10 * 1024 * 1024, int(data["body_truncate_bytes"])))
         return p
 
     def update_server(self, data: dict[str, Any]) -> None:

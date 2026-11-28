@@ -91,7 +91,6 @@ def create_app(data_dir: str | Path) -> Starlette:
                 "timeout_seconds": p.timeout_seconds,
                 "model_override": p.model_override,
                 "max_cache_entries": p.max_cache_entries,
-                "body_truncate_bytes": p.body_truncate_bytes,
             },
             "server": {
                 "version": __version__,

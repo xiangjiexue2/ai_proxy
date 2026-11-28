@@ -3,7 +3,7 @@
 - 上游 Bearer Key 可配置，替换客户端的 Authorization
 - verify_ssl=False 时禁用证书校验
 - 按天记录 token 用量（优先取上游 usage 字段，缺失时本地估算）
-- 每次请求/响应按上限缓存，便于事后查找报错
+- 每次请求/响应全文缓存（条数上限可配），便于事后查找报错
 """
 from __future__ import annotations
 
@@ -199,14 +199,10 @@ class ProxyHandler:
         usage: dict | None = None
         error: str | None = None
         out_parts: list[bytes] = []
-        out_len = 0
         try:
             async for line in resp.aiter_lines():
                 raw = (line + "\n").encode("utf-8", "replace")
-                if out_len < cfg.body_truncate_bytes:
-                    chunk = raw[: cfg.body_truncate_bytes - out_len]
-                    out_parts.append(chunk)
-                    out_len += len(chunk)
+                out_parts.append(raw)
                 if line.startswith("data:"):
                     data = line[5:].strip()
                     if data and data != "[DONE]":
@@ -275,14 +271,14 @@ class ProxyHandler:
             key = auth[7:] if auth.lower().startswith("bearer ") else auth
             h["authorization"] = "Bearer " + mask_key(key)
         body_s = (
-            body[: cfg.body_truncate_bytes].decode("utf-8", "replace")
+            body.decode("utf-8", "replace")
             if isinstance(body, (bytes, bytearray))
-            else str(body)[: cfg.body_truncate_bytes]
+            else str(body)
         )
         resp_s = (
-            response_bytes[: cfg.body_truncate_bytes].decode("utf-8", "replace")
+            response_bytes.decode("utf-8", "replace")
             if isinstance(response_bytes, (bytes, bytearray))
-            else str(response_bytes)[: cfg.body_truncate_bytes]
+            else str(response_bytes)
         )
         try:
             self.db.add_cache(
