@@ -13,7 +13,7 @@
 | 按天用量 | 按天、按模型记录 prompt / completion tokens 与请求、错误数；优先取上游 `usage` 字段，缺失时本地估算（CJK 感知） |
 | 报文缓存 | 保留最近 N 次请求/响应（上限可配），报文全文存储；Authorization 自动脱敏；用于事后查找报错 |
 | 错误分析 | 汇总 4xx/5xx 与连接异常，按状态码 / 路径统计 |
-| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、随时启停/重启、随 ai_proxy 自启动；日志**持久化**到 SQLite（与转发服务同库），按最近 N 行滚动保留（N 页面可配），重启 ai_proxy 后仍可回看 |
+| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、随时启停/重启、随 ai_proxy 自启动；日志**持久化**到 SQLite（与转发服务同库），按最近 N 行滚动保留（N 页面可配），重启 ai_proxy 后仍可回看；可选配置**代理端口**——客户端经代理端口访问，ai_proxy 透明转发（SSE 流式增量透传）并缓存请求/响应报文，在「MCP 服务 → 报文缓存」页查看 |
 | Web 配置端 | 启动时用 `--port` 指定控制台端口，浏览器访问本机即可；转发服务可另配监听端口（免重启即时生效）；所有配置保存后**即时生效**；14 天用量堆叠图、按模型统计 |
 | 加密持久化 | 配置经 Fernet 加密（AES-CBC + HMAC）存于 `data/config.enc`，密钥 `data/key.key`（0600）；统计存 SQLite `data/ai_proxy.db`。**全程无明文 txt/json** |
 
@@ -79,13 +79,17 @@ python3 -m venv .venv
 
 日志按服务持久化在 `data/ai_proxy.db`（`mcp_log` 表），滚动保留最近 N 行（添加/编辑时可配，10–5000，默认 200）；即使 ai_proxy 重启，页面上仍可回看历史日志，删除服务时其日志同步清除。
 
+### MCP 报文代理与缓存
+
+添加服务时可填**代理端口**：ai_proxy 在该端口监听并把请求转发到真实服务端口（SSE 流式逐行增量透传），同时把每次请求/应答全文存到「MCP 服务 → 报文缓存」页（滚动保留最近 100 条，Authorization 脱敏，流式响应聚合留存）。代理随服务启停自动联动（停止服务即释放代理端口，启动/重启自动恢复），删除服务时其缓存同步清除。
+
 > 若 MCP 应用由 FastMCP 生成，uvicorn 属性通常填 `mcp.streamable_http_app()`（或 `sse_app()`）的返回变量名；文件里直接 `app = ...` 的填 `app`。
 
 ## 数据与安全
 
 - `data/config.enc` — Fernet 加密配置（含 Bearer Key）
 - `data/key.key` — 解密密钥（0600 权限；丢失则配置无法解密，属正常设计）
-- `data/ai_proxy.db` — SQLite（按天/小时用量、报文缓存、MCP 日志）
+- `data/ai_proxy.db` — SQLite（按天/小时用量、报文缓存、MCP 报文缓存、MCP 日志）
 - 整个 `data/` 目录可随软件拷贝迁移，磁盘上无明文敏感信息
 - 报文缓存中 Authorization 头已脱敏；请求/响应体全文保留
 
@@ -101,7 +105,7 @@ python -m ai_proxy --port 8700
 
 - 客户端指向 `http://127.0.0.1:8700`（路径 `/chat/completions`），model 随意，流式 / 一次性均可
 - `POST /mock_error`（经代理）模拟上游 500，验证缓存与错误分析
-- `tools/mock_mcp.py` 是最小服务，可加为受管 MCP 服务（属性 `app`）验证启停/健康检查/日志
+- `tools/mock_mcp.py` 是最小服务，可加为受管 MCP 服务（属性 `app`）验证启停/健康检查/日志/报文代理（填代理端口后经该端口访问，如 `GET /mcp/sse` 流式、`POST /mcp/echo` 回显）
 
 ## FAQ
 

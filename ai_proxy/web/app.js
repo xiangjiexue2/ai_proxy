@@ -62,11 +62,15 @@ $$("nav a[data-page]").forEach(a => {
 $("#nav-group-proxy").addEventListener("click", () => {
   $("#nav-group-proxy").classList.toggle("open");
 });
+$("#nav-group-mcp").addEventListener("click", () => {
+  $("#nav-group-mcp").classList.toggle("open");
+});
 
 function refreshPage(page) {
   if (page === "overview") { loadOverview(); loadHeartbeat(); }
   else if (page === "proxy") { loadConfigForm(); loadProbe(); }
   else if (page === "mcp") loadMcp();
+  else if (page === "mcp-cache") loadMcpCache();
   else if (page === "cache") loadCache();
 }
 
@@ -393,16 +397,43 @@ $("#probe-send").addEventListener("click", async () => {
 
 /* ================= MCP 服务 ================= */
 
+/* 侧边栏系统状态：按 MCP 服务实际状态动态显示 */
+async function refreshSysLine(items) {
+  const el = $("#sys-line");
+  if (!el) return;
+  if (!items) {
+    try { items = (await api("/api/mcp")).items; } catch (e) { return; }
+  }
+  let cls = "", text = "SYSTEM ONLINE";
+  if (items.length) {
+    const good = items.filter(s => s.status === "running" && s.healthy).length;
+    const running = items.filter(s => s.status === "running").length;
+    if (good < items.length && good > 0 || (good === 0 && running > 0)) {
+      cls = "amber"; text = "PARTIAL ONLINE";
+    } else if (good === 0 && running === 0) {
+      cls = "red"; text = "MCP OFFLINE";
+    }
+  }
+  el.className = "sys-line" + (cls ? " " + cls : "");
+  el.innerHTML = `<span class="pulse ${cls}"></span>${text}`;
+}
+
 async function loadMcp() {
   try {
     const { items } = await api("/api/mcp");
+    // 先构建全部卡片，成功后再替换列表——单张卡片异常不会清空整个列表
+    const cards = items.map(mcpCard);
     const wrap = $("#mcp-list");
-    wrap.innerHTML = "";
     setText("#mcp-count", items.length ? items.length + " 个服务 · 可并发运行" : "");
-    if (!items.length) {
-      wrap.innerHTML = '<div class="card empty">还没有 MCP 服务。在下方添加一个——直接填写现有 MCP 的 Python 文件路径即可。</div>';
-    }
-    for (const s of items) wrap.appendChild(mcpCard(s));
+    wrap.innerHTML = items.length
+      ? "" : '<div class="card empty">还没有 MCP 服务。在下方添加一个——直接填写现有 MCP 的 Python 文件路径即可。</div>';
+    for (const c of cards) wrap.appendChild(c);
+    const sel = $("#mcp-cache-svc");
+    const curSel = sel.value;
+    sel.innerHTML = '<option value="">全部服务</option>' +
+      items.map(s => `<option value="${s.id}">${esc(s.name)}</option>`).join("");
+    if (curSel) sel.value = curSel;
+    refreshSysLine(items);
   } catch (e) { toast("加载 MCP 服务失败: " + e.message, false); }
 }
 
@@ -423,7 +454,7 @@ function mcpCard(s) {
     `<span class="dot ${dot}"></span>` +
     '<div class="mcp-title">' +
     `<div class="mcp-name">${esc(s.name)}<span class="mcp-status muted">${esc(st)}</span></div>` +
-    `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
+    `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.proxy_port ? "　PROXY : " + s.proxy_port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
     "</div>" +
     '<div class="mcp-actions">' +
     (running
@@ -435,7 +466,6 @@ function mcpCard(s) {
     "</div></div>" +
     '<div class="mcp-log hidden"><pre>（暂无输出）</pre></div>';
   const act = name => el.querySelector('[data-act="' + name + '"]');
-  act("start").onclick = null;
   const bStart = act("start"), bStop = act("stop"), bRestart = act("restart");
   if (bStart) bStart.onclick = async () => {
     try { await api(`/api/mcp/${s.id}/start`, { method: "POST" }); toast("已启动"); loadMcp(); }
@@ -473,6 +503,7 @@ $("#mcp-add").addEventListener("click", async () => {
     command: $("#m-cmd").value.trim(),
     attr: $("#m-attr").value.trim() || "app",
     port: $("#m-port").value.trim(),
+    proxy_port: parseInt($("#m-proxy-port").value, 10) || 0,
     log_lines: parseInt($("#m-loglines").value, 10) || 200,
     enabled: $("#m-enabled").checked,
   };
@@ -481,9 +512,96 @@ $("#mcp-add").addEventListener("click", async () => {
   try {
     await api("/api/mcp", { method: "POST", body: JSON.stringify(payload) });
     $("#m-name").value = ""; $("#m-file").value = "";
-    $("#m-cmd").value = ""; $("#m-port").value = ""; $("#m-enabled").checked = false;
+    $("#m-cmd").value = ""; $("#m-port").value = "";
+    $("#m-proxy-port").value = ""; $("#m-enabled").checked = false;
     toast("已添加" + (payload.enabled ? " 并启动" : ""));
     loadMcp();
+  } catch (e) { toast(e.message, false); }
+});
+
+/* ================= MCP 报文缓存 ================= */
+
+let mcpCacheItems = [];
+
+async function loadMcpCache() {
+  try {
+    const svcId = $("#mcp-cache-svc").value;
+    const { items, count } = await api(
+      "/api/mcp/cache?limit=100" + (svcId ? "&svc_id=" + encodeURIComponent(svcId) : ""));
+    mcpCacheItems = items;
+    setText("#mcp-cache-count", `共 ${count} 条（按上限自动裁剪）`);
+    renderMcpCacheList();
+  } catch (e) { toast("加载 MCP 报文缓存失败: " + e.message, false); }
+}
+
+function renderMcpCacheList() {
+  const tb = $("#mcp-cache-tbody");
+  tb.innerHTML = "";
+  $$(".mcp-cache-detail-row").forEach(r => r.remove());
+  if (!mcpCacheItems.length) {
+    tb.innerHTML = '<tr><td colspan="7"><span class="muted">暂无缓存报文 —— 为 MCP 服务配置「代理端口」，客户端经该端口访问即可捕获</span></td></tr>';
+    return;
+  }
+  for (const it of mcpCacheItems) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    const path = it.method + " " + it.path;
+    const badge = it.status == null
+      ? '<span class="badge gray">—</span>'
+      : `<span class="badge ${it.status >= 400 ? "red" : "green"}">${it.status}</span>`;
+    tr.innerHTML =
+      `<td class="mono">${fmtTime(it.ts)}</td>` +
+      `<td>${esc(it.svc_name || "")}</td>` +
+      `<td class="path mono" title="${esc(path)}">${esc(path)}</td>` +
+      `<td>${badge}</td>` +
+      `<td>${it.is_stream ? "流式" : "一次性"}</td>` +
+      `<td class="mono">${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
+      `<td>${it.error ? `<span class="err-preview" title="${esc(it.error)}">${esc(it.error)}</span>` : ""}</td>`;
+    tr.addEventListener("click", () => toggleMcpCacheDetail(tr, it.id));
+    tb.appendChild(tr);
+  }
+}
+
+async function toggleMcpCacheDetail(tr, id) {
+  const prev = $("#mcp-cache-detail-" + id);
+  if (prev) { prev.remove(); return; }
+  $$(".mcp-cache-detail-row").forEach(r => r.remove());
+  const row = document.createElement("tr");
+  row.className = "mcp-cache-detail-row cache-detail-row";
+  row.innerHTML = '<td colspan="7"><div class="cache-detail" id="mcp-cache-detail-' + id +
+    '"><span class="muted">加载中…</span></div></td>';
+  tr.after(row);
+  try {
+    const d = await api("/api/mcp/cache/" + id);
+    const box = $("#mcp-cache-detail-" + id);
+    if (!box) return;
+    const badge = d.status == null ? "gray" : (d.status >= 400 ? "red" : "green");
+    const reqText = prettyJson(d.request_headers) + "\n\n" + prettyJson(d.request_body);
+    const respText = d.error
+      ? "--- error ---\n" + d.error
+      : (d.is_stream ? String(d.response_body || "（空）") : prettyJson(d.response_body));
+    box.innerHTML =
+      '<div class="detail-meta">' +
+      `<span class="badge ${badge}">${d.status != null ? "HTTP " + d.status : "CONNECTION"}</span>` +
+      `<span class="muted">${fmtTime(d.ts)}  ${d.method} ${esc(d.path)}${d.latency_ms != null ? "  " + d.latency_ms + " ms" : ""}</span>` +
+      "</div>" +
+      '<div class="detail-grid">' +
+      '<div><div class="detail-label">Request</div><div class="detail-box">' + esc(reqText) + "</div></div>" +
+      '<div><div class="detail-label">Response</div><div class="detail-box">' + esc(respText) + "</div></div>" +
+      "</div>";
+  } catch (e) {
+    const box = $("#mcp-cache-detail-" + id);
+    if (box) box.innerHTML = '<span class="warn">加载失败：' + esc(e.message) + "</span>";
+  }
+}
+
+$("#mcp-cache-svc").addEventListener("change", () => loadMcpCache());
+
+$("#mcp-cache-clear").addEventListener("click", async () => {
+  if (!confirm("确定清空全部 MCP 报文缓存？")) return;
+  try {
+    await api("/api/mcp/cache/clear", { method: "POST" });
+    toast("已清空"); loadMcpCache();
   } catch (e) { toast(e.message, false); }
 });
 
@@ -653,13 +771,16 @@ async function loadServerInfo() {
     const dir = c.server.data_dir.replace(/[\\/]+/g, "/").split("/");
     setText("#server-info", "v" + c.server.version + " · " + dir.slice(-2).join("/"));
   } catch (e) { /* ignore */ }
+  refreshSysLine();
 }
 
 setInterval(() => {
   if (document.hidden) return;
   if (currentPage === "overview") loadOverview();
   else if (currentPage === "mcp") loadMcp();
+  else if (currentPage === "mcp-cache") loadMcpCache();
   else if (currentPage === "cache") loadCache();
+  if (currentPage !== "mcp") refreshSysLine();
 }, 30000);
 
 /* 心跳状态在概览页每 5 秒刷新一次 */

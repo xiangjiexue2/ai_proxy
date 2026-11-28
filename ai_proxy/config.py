@@ -40,6 +40,7 @@ class McpService:
     command: str = ""        # file 为空时的自定义启动命令
     attr: str = "app"        # uvicorn 目标属性（file 模式用）
     port: int | None = None  # 服务端口（用于健康检查）
+    proxy_port: int = 0      # ai_proxy 代理端口（0 = 不代理）；客户端经它访问，报文被缓存
     enabled: bool = False    # 随 ai_proxy 启动
     log_lines: int = 200     # 日志保留最近 N 条
 
@@ -78,6 +79,7 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
                 command=str(s.get("command", "")),
                 attr=str(s.get("attr", "app") or "app"),
                 port=(int(port) if port not in (None, "") else None),
+                proxy_port=max(0, min(65535, int(s.get("proxy_port", 0) or 0))),
                 enabled=bool(s.get("enabled", False)),
                 log_lines=max(10, min(5000, int(s.get("log_lines", 200) or 200))),
             )

@@ -82,6 +82,7 @@ class McpManager:
             item = {
                 "id": s.id, "name": s.name, "file": s.file,
                 "command": s.command, "attr": s.attr, "port": s.port,
+                "proxy_port": s.proxy_port,
                 "enabled": s.enabled, "log_lines": s.log_lines,
                 "status": status, "healthy": healthy,
                 "log": "", "started_at": None, "exit_code": None,

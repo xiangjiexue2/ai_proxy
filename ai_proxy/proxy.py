@@ -334,8 +334,10 @@ class ProxyHandler:
     def _record(self, request, path, status, is_stream, model,
                 prompt_t, completion_t, latency_ms, error, headers,
                 body, response_bytes, cfg) -> None:
-        h = dict(headers)
-        auth = h.get("authorization") or h.get("Authorization")
+        # 统一处理所有大小写变体（Authorization/authorization/…），
+        # 避免残留未脱敏的真实 Key
+        h = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        auth = next((v for k, v in headers.items() if k.lower() == "authorization"), None)
         if auth:
             key = auth[7:] if auth.lower().startswith("bearer ") else auth
             h["authorization"] = "Bearer " + mask_key(key)

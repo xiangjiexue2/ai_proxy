@@ -27,7 +27,7 @@ import uvicorn
 from starlette.applications import Starlette
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-from starlette.responses import FileResponse, JSONResponse
+from starlette.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
@@ -64,10 +64,13 @@ def create_app(data_dir: str | Path) -> Starlette:
         mcp.bind_loop(asyncio.get_running_loop(), root)
         mcp.auto_start()
         await _sync_proxy_server()
+        await _sync_mcp_proxies()
         await _apply_heartbeat_interval(config_store.config.proxy.heartbeat_interval_seconds)
         try:
             yield
         finally:
+            for _sid in list(mcp_proxies.keys()):
+                await _stop_mcp_proxy(_sid)
             if hb_task and not hb_task.done():
                 hb_task.cancel()
             await _stop_proxy_server()
@@ -168,6 +171,168 @@ def create_app(data_dir: str | Path) -> Starlette:
         await _stop_proxy_server()
         if want:
             await _start_proxy_server(want)
+
+    # ---------------- MCP 服务代理（报文缓存） ----------------
+    MCP_RESP_CAPTURE_LIMIT = 1_000_000  # 流式响应采集上限（字节）
+
+    mcp_proxies: dict[str, dict] = {}  # svc_id -> {"server", "task", "port"}
+
+    @staticmethod
+    def _mask_auth(headers: dict) -> dict:
+        """脱敏请求头中所有大小写变体的 authorization。"""
+        out = {k: v for k, v in headers.items() if k.lower() != "authorization"}
+        auth = next((v for k, v in headers.items() if k.lower() == "authorization"), None)
+        if auth:
+            key = auth[7:] if auth.lower().startswith("bearer ") else auth
+            out["authorization"] = "Bearer " + mask_key(key)
+        return out
+
+    def _build_mcp_proxy_app(svc_id: str) -> Starlette:
+        async def mcp_proxy_handler(request: Request):
+            svc = config_store.get_service(svc_id)
+            if not svc or not svc.port:
+                return JSONResponse({"detail": "MCP 服务未配置或未运行"},
+                                    status_code=502)
+            upstream = f"http://127.0.0.1:{svc.port}{request.url.path}"
+            if request.url.query:
+                upstream += "?" + request.url.query
+            body = await request.body()
+            fwd_headers = {k: v for k, v in request.headers.items()
+                           if k.lower() not in {"host", "content-length", "connection",
+                                                "accept-encoding", "transfer-encoding",
+                                                "upgrade", "proxy-authorization", "keep-alive"}}
+            req_headers_s = json.dumps(_mask_auth(fwd_headers), ensure_ascii=False)
+            req_body_s = body.decode("utf-8", "replace")
+            t0 = time.monotonic()
+            client = httpx2.AsyncClient(verify=True, timeout=300.0,
+                                        follow_redirects=False)
+            try:
+                resp = await client.send(
+                    httpx2.Request(request.method, upstream, headers=fwd_headers,
+                                   content=body),
+                    stream=True)
+            except httpx2.TimeoutException:
+                await client.aclose()
+                data_store.add_mcp_cache(
+                    svc_id=svc_id, method=request.method, path=request.url.path,
+                    status=504, is_stream=False,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error="upstream timeout", request_headers=req_headers_s,
+                    request_body=req_body_s, response_body="")
+                return JSONResponse({"detail": "MCP 上游超时"}, status_code=504)
+            except httpx2.HTTPError as e:
+                await client.aclose()
+                data_store.add_mcp_cache(
+                    svc_id=svc_id, method=request.method, path=request.url.path,
+                    status=502, is_stream=False,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error=f"{type(e).__name__}: {e}", request_headers=req_headers_s,
+                    request_body=req_body_s, response_body="")
+                return JSONResponse({"detail": f"无法连接 MCP 上游: {e}"},
+                                    status_code=502)
+
+            resp_skip = {"content-length", "connection", "transfer-encoding",
+                         "content-encoding", "keep-alive"}
+            resp_headers = {k: v for k, v in resp.headers.items()
+                            if k.lower() not in resp_skip}
+            is_stream = "text/event-stream" in resp.headers.get("content-type", "")
+            if not is_stream:
+                data = await resp.aread()
+                await resp.aclose()
+                await client.aclose()
+                data_store.add_mcp_cache(
+                    svc_id=svc_id, method=request.method, path=request.url.path,
+                    status=resp.status_code, is_stream=False,
+                    latency_ms=int((time.monotonic() - t0) * 1000),
+                    error=None, request_headers=req_headers_s,
+                    request_body=req_body_s,
+                    response_body=data.decode("utf-8", "replace"))
+                return Response(content=data, status_code=resp.status_code,
+                                headers=resp_headers,
+                                media_type=resp.headers.get("content-type"))
+
+            async def _capture():
+                parts: list[bytes] = []
+                size = 0
+                try:
+                    async for line in resp.aiter_lines():
+                        raw = (line + "\n").encode("utf-8", "replace")
+                        if size < MCP_RESP_CAPTURE_LIMIT:
+                            chunk = raw[: MCP_RESP_CAPTURE_LIMIT - size]
+                            parts.append(chunk)
+                            size += len(chunk)
+                        yield raw
+                finally:
+                    data_store.add_mcp_cache(
+                        svc_id=svc_id, method=request.method,
+                        path=request.url.path, status=resp.status_code,
+                        is_stream=True,
+                        latency_ms=int((time.monotonic() - t0) * 1000),
+                        error=None, request_headers=req_headers_s,
+                        request_body=req_body_s,
+                        response_body=b"".join(parts).decode("utf-8", "replace"))
+                    for closer in (resp.aclose, client.aclose):
+                        try:
+                            await closer()
+                        except Exception:
+                            pass
+
+            return StreamingResponse(
+                _capture(), media_type="text/event-stream",
+                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+        return Starlette(routes=[
+            Route("/{path:path}", mcp_proxy_handler,
+                  methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
+        ])
+
+    async def _stop_mcp_proxy(svc_id: str) -> None:
+        e = mcp_proxies.pop(svc_id, None)
+        if not e or e["server"] is None:
+            return
+        srv, task = e["server"], e["task"]
+        srv.should_exit = True
+        if task is not None:
+            try:
+                await asyncio.wait_for(task, timeout=5)
+            except Exception:
+                pass
+
+    async def _start_mcp_proxy(svc_id: str, port: int) -> None:
+        if not _port_free(port):
+            raise HTTPException(400, f"MCP 代理端口 {port} 已被占用")
+        srv = uvicorn.Server(uvicorn.Config(
+            _build_mcp_proxy_app(svc_id), host="127.0.0.1", port=port,
+            log_level="warning"))
+        mcp_proxies[svc_id] = {"server": srv, "task": None, "port": port}
+        task = asyncio.create_task(srv.serve())
+        mcp_proxies[svc_id]["task"] = task
+        for _ in range(50):  # 等待绑定成功
+            if srv.started:
+                return
+            if task.done():
+                mcp_proxies.pop(svc_id, None)
+                raise HTTPException(400,
+                                    f"MCP 代理端口 {port} 启动失败（端口可能被占用）")
+            await asyncio.sleep(0.1)
+        raise HTTPException(400, f"MCP 代理端口 {port} 未能在限定时间内启动")
+
+    async def _sync_mcp_proxies() -> None:
+        """按配置与服务运行状态同步 MCP 代理端口（即时启停）。"""
+        want: dict[str, int] = {}
+        for s in config_store.config.mcp_services:
+            if s.proxy_port and s.port and mcp.status_of(s.id) == "running":
+                want[s.id] = s.proxy_port
+        for svc_id in list(mcp_proxies.keys()):
+            if svc_id not in want or mcp_proxies[svc_id]["port"] != want[svc_id]:
+                await _stop_mcp_proxy(svc_id)
+        for svc_id, pport in want.items():
+            cur = mcp_proxies.get(svc_id)
+            if not cur or cur["port"] != pport:
+                try:
+                    await _start_mcp_proxy(svc_id, pport)
+                except HTTPException:
+                    pass  # 端口冲突时跳过该服务的代理，不影响服务本体
 
     async def post_config(request: Request):
         try:
@@ -521,9 +686,16 @@ def create_app(data_dir: str | Path) -> Starlette:
         port = int(port) if port not in (None, "") else None
         if file and not port:
             raise HTTPException(400, "file 模式需要指定端口")
+        pport = data.get("proxy_port")
+        pport = int(pport) if pport not in (None, "") else 0
+        if not (0 <= pport <= 65535):
+            raise HTTPException(400, "MCP 代理端口超出范围（0 = 不代理）")
+        if pport and not _port_free(pport):
+            raise HTTPException(400, f"MCP 代理端口 {pport} 已被占用")
         svc = McpService(
             id=uuid.uuid4().hex[:12], name=name, file=file, command=command,
             attr=str(data.get("attr", "app") or "app"), port=port,
+            proxy_port=pport,
             enabled=bool(data.get("enabled", False)),
             log_lines=max(10, min(5000, int(data.get("log_lines", 200) or 200))),
         )
@@ -531,6 +703,7 @@ def create_app(data_dir: str | Path) -> Starlette:
         config_store.save()
         if svc.enabled:
             mcp.start(svc.id)
+        await _sync_mcp_proxies()
         return _json({"ok": True, "id": svc.id})
 
     async def mcp_update(request: Request):
@@ -558,6 +731,14 @@ def create_app(data_dir: str | Path) -> Starlette:
         if "port" in data:
             port = data["port"]
             svc.port = int(port) if port not in (None, "") else None
+        if "proxy_port" in data:
+            pport = data["proxy_port"]
+            pport = int(pport) if pport not in (None, "") else 0
+            if not (0 <= pport <= 65535):
+                raise HTTPException(400, "MCP 代理端口超出范围（0 = 不代理）")
+            if pport and not _port_free(pport):
+                raise HTTPException(400, f"MCP 代理端口 {pport} 已被占用")
+            svc.proxy_port = pport
         if "enabled" in data:
             svc.enabled = bool(data["enabled"])
         if "log_lines" in data:
@@ -565,9 +746,10 @@ def create_app(data_dir: str | Path) -> Starlette:
         if svc.file and not svc.port:
             raise HTTPException(400, "file 模式需要指定端口")
         config_store.save()
+        await _sync_mcp_proxies()
         return _json({"ok": True})
 
-    def mcp_delete(request: Request):
+    async def mcp_delete(request: Request):
         svc_id = request.path_params["svc_id"]
         svc = config_store.get_service(svc_id)
         if not svc:
@@ -577,25 +759,50 @@ def create_app(data_dir: str | Path) -> Starlette:
             s for s in config_store.config.mcp_services if s.id != svc_id
         ]
         data_store.clear_mcp_log(svc_id)
+        data_store.clear_mcp_cache_svc(svc_id)
         config_store.save()
+        await _sync_mcp_proxies()
         return _json({"ok": True})
 
-    def mcp_start(request: Request):
+    async def mcp_start(request: Request):
         ok, msg = mcp.start(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
+        await _sync_mcp_proxies()
         return _json({"ok": True})
 
-    def mcp_stop(request: Request):
+    async def mcp_stop(request: Request):
         ok, msg = mcp.stop(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
+        await _sync_mcp_proxies()
         return _json({"ok": True})
 
-    def mcp_restart(request: Request):
+    async def mcp_restart(request: Request):
         ok, msg = mcp.restart(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
+        await _sync_mcp_proxies()
+        return _json({"ok": True})
+
+    # ---------------- MCP 报文缓存 API ----------------
+    def mcp_cache_list(request: Request):
+        limit = _int_param(request, "limit", 100)
+        svc_id = request.query_params.get("svc_id", "") or None
+        items = data_store.list_mcp_cache(limit, svc_id)
+        names = {s.id: s.name for s in config_store.config.mcp_services}
+        for it in items:
+            it["svc_name"] = names.get(it["svc_id"], "（已删除服务）")
+        return _json({"items": items, "count": len(items)})
+
+    def mcp_cache_detail(request: Request):
+        d = data_store.get_mcp_cache(int(request.path_params["cid"]))
+        if not d:
+            raise HTTPException(404, "缓存条目不存在")
+        return _json(d)
+
+    def mcp_cache_clear(request: Request):
+        data_store.clear_mcp_cache()
         return _json({"ok": True})
 
     # ---------------- LLM 代理 ----------------
@@ -626,6 +833,9 @@ def create_app(data_dir: str | Path) -> Starlette:
             Route("/api/probe", probe, methods=["POST"]),
             Route("/api/mcp", mcp_list, methods=["GET"]),
             Route("/api/mcp", mcp_create, methods=["POST"]),
+            Route("/api/mcp/cache", mcp_cache_list, methods=["GET"]),
+            Route("/api/mcp/cache/clear", mcp_cache_clear, methods=["POST"]),
+            Route("/api/mcp/cache/{cid}", mcp_cache_detail, methods=["GET"]),
             Route("/api/mcp/{svc_id}", mcp_update, methods=["PUT"]),
             Route("/api/mcp/{svc_id}", mcp_delete, methods=["DELETE"]),
             Route("/api/mcp/{svc_id}/start", mcp_start, methods=["POST"]),

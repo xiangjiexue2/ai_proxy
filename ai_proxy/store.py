@@ -50,6 +50,21 @@ CREATE TABLE IF NOT EXISTS request_cache (
     request_body TEXT,
     response_body TEXT
 );
+CREATE TABLE IF NOT EXISTS mcp_cache (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    svc_id TEXT NOT NULL,
+    ts REAL NOT NULL,
+    method TEXT NOT NULL,
+    path TEXT NOT NULL,
+    status INTEGER,
+    is_stream INTEGER NOT NULL DEFAULT 0,
+    latency_ms INTEGER,
+    error TEXT,
+    request_headers TEXT,
+    request_body TEXT,
+    response_body TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_cache_svc ON mcp_cache (svc_id, id);
 """
 
 
@@ -137,7 +152,7 @@ class DataStore:
         for h in range(24):
             p, c, r, e = have.get(h, (0, 0, 0, 0))
             out.append({"hour": h, "prompt_tokens": p, "completion_tokens": c,
-                        "requests": r, "errors": e})
+                        "total_tokens": p + c, "requests": r, "errors": e})
         return out
 
     def clear_usage(self) -> None:
@@ -214,6 +229,66 @@ class DataStore:
             return self._conn.execute(
                 "SELECT COUNT(*) AS c FROM request_cache"
             ).fetchone()["c"]
+
+    # ---------------- MCP 报文缓存（代理转发落库） ----------------
+    def add_mcp_cache(self, *, svc_id: str, method: str, path: str, status: int | None,
+                      is_stream: bool, latency_ms: int | None, error: str | None,
+                      request_headers: str | None, request_body: str | None,
+                      response_body: str | None, max_entries: int = 100) -> int:
+        with self._lock:
+            cur = self._conn.execute(
+                """INSERT INTO mcp_cache
+                     (svc_id, ts, method, path, status, is_stream, latency_ms, error,
+                      request_headers, request_body, response_body)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (svc_id, time.time(), method, path, status, 1 if is_stream else 0,
+                 latency_ms, error, request_headers, request_body, response_body),
+            )
+            cid = int(cur.lastrowid)
+            n = self._conn.execute("SELECT COUNT(*) AS c FROM mcp_cache").fetchone()["c"]
+            if n > max_entries:
+                self._conn.execute(
+                    "DELETE FROM mcp_cache WHERE id IN "
+                    "(SELECT id FROM mcp_cache ORDER BY id ASC LIMIT ?)",
+                    (n - max_entries,),
+                )
+            self._conn.commit()
+            return cid
+
+    def list_mcp_cache(self, limit: int = 100, svc_id: str | None = None) -> list[dict[str, Any]]:
+        sql = ("SELECT id, svc_id, ts, method, path, status, is_stream, latency_ms, error "
+               "FROM mcp_cache")
+        args: list[Any] = []
+        if svc_id:
+            sql += " WHERE svc_id = ?"
+            args.append(svc_id)
+        sql += " ORDER BY id DESC LIMIT ?"
+        args.append(max(1, min(int(limit), 500)))
+        with self._lock:
+            rows = self._conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
+
+    def get_mcp_cache(self, cid: int) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM mcp_cache WHERE id = ?", (int(cid),)
+            ).fetchone()
+        return dict(row) if row else None
+
+    def delete_mcp_cache(self, cid: int) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM mcp_cache WHERE id = ?", (int(cid),))
+            self._conn.commit()
+
+    def clear_mcp_cache(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM mcp_cache")
+            self._conn.commit()
+
+    def clear_mcp_cache_svc(self, svc_id: str) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM mcp_cache WHERE svc_id = ?", (svc_id,))
+            self._conn.commit()
 
     # ---------------- MCP 日志（持久化，与转发服务同库） ----------------
     def add_mcp_log(self, service_id: str, line: str, max_lines: int) -> None:

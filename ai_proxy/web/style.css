@@ -95,6 +95,10 @@ body {
   display: flex; align-items: center; gap: 8px;
 }
 .pulse { width: 7px; height: 7px; border-radius: 50%; background: var(--green); box-shadow: 0 0 8px rgba(5, 150, 105, 0.7); animation: pulse 2s infinite; }
+.pulse.amber { background: var(--amber); box-shadow: 0 0 8px rgba(217, 119, 6, 0.7); }
+.pulse.red { background: var(--red); box-shadow: 0 0 8px rgba(220, 38, 38, 0.7); }
+.sys-line.amber { color: var(--amber); }
+.sys-line.red { color: var(--red); }
 @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .35; } }
 
 /* ---------- 主区域 ---------- */
@@ -180,7 +184,7 @@ h4 { margin: 18px 0 8px; font-family: var(--mono); font-size: 11px; font-weight:
 .cache-detail { min-width: 0; }
 .detail-meta { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
 .detail-meta .detail-del { margin-left: auto; }
-.detail-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+.detail-grid { display: grid; grid-template-columns: 1fr; gap: 14px; }
 .detail-label {
   font-family: var(--mono); font-size: 10px; letter-spacing: 0.14em;
   color: var(--muted); text-transform: uppercase; margin-bottom: 6px;
@@ -255,6 +259,12 @@ h4 { margin: 18px 0 8px; font-family: var(--mono); font-size: 11px; font-weight:
   font-weight: 500; color: var(--text); cursor: pointer; user-select: none;
 }
 .filter-toggle input { accent-color: var(--blue); width: 15px; height: 15px; cursor: pointer; }
+.filter-select {
+  background: rgba(255, 255, 255, 0.85); border: 1px solid rgba(16, 32, 60, 0.18);
+  border-radius: 9px; padding: 6px 10px; font-size: 12px; color: var(--text);
+  font-family: var(--mono); cursor: pointer;
+}
+.filter-select:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
 
 /* ---------- MCP ---------- */
 .mcp-card { margin-bottom: 14px; }
