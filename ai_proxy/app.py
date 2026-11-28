@@ -1,7 +1,7 @@
 """Starlette 应用：Web 控制台 + 配置 API + LLM 代理。
 
 控制台监听端口由启动时命令行 --port 决定（配置页不可更改）；
-转发服务（/v1）可额外监听独立端口（proxy_listen_port），修改即时生效。
+转发服务（/chat/completions 等根级路径）可额外监听独立端口（proxy_listen_port），修改即时生效。
 上游流式（SSE）响应在两个端口上都逐行增量透传给客户端。
 
 Starlette 与 FastAPI 的调用约定差异（本文件已按前者适配）：
@@ -112,9 +112,9 @@ def create_app(data_dir: str | Path) -> Starlette:
         """仅含转发路由的 app（转发服务独立端口用）。"""
         return Starlette(
             routes=[
-                Route("/v1/{path:path}", llm_proxy,
+                Route("/", llm_proxy_root, methods=["GET", "POST"]),
+                Route("/{path:path}", llm_proxy,
                       methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
-                Route("/v1", llm_proxy_root, methods=["GET", "POST"]),
             ],
             exception_handlers={HTTPException: _http_exception_handler},
         )
@@ -501,11 +501,10 @@ def create_app(data_dir: str | Path) -> Starlette:
             Route("/api/mcp/{svc_id}/start", mcp_start, methods=["POST"]),
             Route("/api/mcp/{svc_id}/stop", mcp_stop, methods=["POST"]),
             Route("/api/mcp/{svc_id}/restart", mcp_restart, methods=["POST"]),
-            Route("/v1/{path:path}", llm_proxy,
-                  methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
-            Route("/v1", llm_proxy_root, methods=["GET", "POST"]),
             Route("/", index, methods=["GET"]),
             Mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static"),
+            Route("/{path:path}", llm_proxy,
+                  methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
         ],
         lifespan=lifespan,
         exception_handlers={HTTPException: _http_exception_handler},

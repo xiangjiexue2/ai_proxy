@@ -75,7 +75,7 @@
         <div class="field">
           <label>上游地址 BASE URL</label>
           <input id="f-url" type="text" placeholder="https://api.openai.com/v1">
-          <div class="hint">OpenAI 兼容接口前缀，客户端请求 /v1/chat/completions 将转发到此地址</div>
+          <div class="hint">OpenAI 兼容接口前缀（含 /v1 或不含均可），客户端请求 /chat/completions 将转发到此地址</div>
         </div>
         <div class="field">
           <label>BEARER KEY</label>
@@ -108,7 +108,7 @@
           <div>
             <label>转发服务端口（可选）</label>
             <input id="f-proxy-port" type="number" min="0" max="65535" placeholder="0 = 与控制台共用端口">
-            <div class="hint">大模型转发服务（/v1）额外监听的端口，保存即时生效；为 0 时与控制台共用端口</div>
+            <div class="hint">大模型转发服务（/chat/completions）额外监听的端口，保存即时生效；为 0 时与控制台共用端口</div>
           </div>
         </div>
         <div class="actions">

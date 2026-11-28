@@ -3,9 +3,9 @@
 用法:
     python tools/mock_llm.py --port 8799
 
-端点:
-    POST /v1/chat/completions   流式(SSE) / 一次性，均带 usage
-    POST /v1/mock_error         固定返回 500，用于测试错误链路
+端点（带 /v1 前缀与不带前缀均可，模拟两类上游）:
+    POST /v1/chat/completions, POST /chat/completions   流式(SSE) / 一次性，均带 usage
+    POST /v1/mock_error, POST /mock_error               固定返回 500，用于测试错误链路
 """
 import argparse
 import asyncio
@@ -60,7 +60,9 @@ async def mock_error(request):
 
 app = Starlette(routes=[
     Route("/v1/chat/completions", chat, methods=["POST"]),
+    Route("/chat/completions", chat, methods=["POST"]),
     Route("/v1/mock_error", mock_error, methods=["POST"]),
+    Route("/mock_error", mock_error, methods=["POST"]),
 ])
 
 
