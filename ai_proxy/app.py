@@ -16,6 +16,7 @@ import json
 import socket
 import time
 import uuid
+from collections import deque
 from contextlib import asynccontextmanager
 from datetime import date, timedelta
 from pathlib import Path
@@ -63,9 +64,12 @@ def create_app(data_dir: str | Path) -> Starlette:
         mcp.bind_loop(asyncio.get_running_loop(), root)
         mcp.auto_start()
         await _sync_proxy_server()
+        await _apply_heartbeat_interval(config_store.config.proxy.heartbeat_interval_seconds)
         try:
             yield
         finally:
+            if hb_task and not hb_task.done():
+                hb_task.cancel()
             await _stop_proxy_server()
             mcp.stop_all()
             data_store.close()
@@ -91,6 +95,7 @@ def create_app(data_dir: str | Path) -> Starlette:
                 "timeout_seconds": p.timeout_seconds,
                 "model_override": p.model_override,
                 "max_cache_entries": p.max_cache_entries,
+                "heartbeat_interval_seconds": p.heartbeat_interval_seconds,
             },
             "server": {
                 "version": __version__,
@@ -206,7 +211,105 @@ def create_app(data_dir: str | Path) -> Starlette:
 
         config_store.save()
         data_store.prune_cache(config_store.config.proxy.max_cache_entries)
+        if "heartbeat_interval_seconds" in proxy_data:
+            await _apply_heartbeat_interval(
+                config_store.config.proxy.heartbeat_interval_seconds)
         return _json(_config_view())
+
+    # ---------------- 模型可用性探测（心跳） ----------------
+    hb: dict[str, Any] = {
+        "interval": 0,
+        "status": "off",  # off / checking / ok / error
+        "last_at": None,
+        "last_status": None,
+        "last_error": None,
+        "latency_ms": None,
+        "history": deque(maxlen=50),
+    }
+    hb_task: asyncio.Task | None = None
+
+    async def _heartbeat_once():
+        """向 upstream 发一个最小 ping 请求，记录可用性结果。
+
+        心跳只用于可用性探测：不落报文缓存、不计入 token 用量。
+        """
+        cfg = config_store.config.proxy
+        if not cfg.upstream_base_url:
+            hb.update(status="error", last_at=time.time(),
+                      last_status=None, last_error="未配置上游地址")
+        else:
+            url = cfg.upstream_base_url.rstrip("/") + "/chat/completions"
+            headers = {"Content-Type": "application/json"}
+            if cfg.upstream_api_key:
+                headers["Authorization"] = "Bearer " + cfg.upstream_api_key
+            payload = json.dumps({
+                "model": cfg.model_override or "probe",
+                "messages": [{"role": "user", "content": "ping"}],
+                "stream": False,
+            }).encode("utf-8")
+            t0 = time.monotonic()
+            client = httpx2.AsyncClient(
+                verify=cfg.verify_ssl, timeout=min(cfg.timeout_seconds, 30.0),
+                follow_redirects=False)
+            try:
+                resp = await client.send(
+                    httpx2.Request("POST", url, headers=headers,
+                                   content=payload),
+                    stream=True)
+                raw = await resp.aread()
+                st = resp.status_code
+                await resp.aclose()
+                err = raw[:512].decode("utf-8", "replace") if st >= 400 else None
+                hb.update(status="ok" if st < 400 else "error",
+                          last_at=time.time(), last_status=st, last_error=err,
+                          latency_ms=int((time.monotonic() - t0) * 1000))
+            except Exception as e:
+                hb.update(status="error", last_at=time.time(),
+                          last_status=None, last_error=f"{type(e).__name__}: {e}",
+                          latency_ms=int((time.monotonic() - t0) * 1000))
+            finally:
+                await client.aclose()
+        hb["history"].append({
+            "at": hb["last_at"], "ok": hb["status"] == "ok",
+            "status": hb["last_status"], "latency_ms": hb["latency_ms"],
+            "error": hb["last_error"],
+        })
+
+    async def _apply_heartbeat_interval(seconds: int):
+        """按配置启停心跳任务（保存配置即时生效）。"""
+        nonlocal hb_task
+        hb["interval"] = max(0, int(seconds or 0))
+        if hb_task and not hb_task.done():
+            hb_task.cancel()
+            try:
+                await hb_task
+            except BaseException:
+                pass
+        hb_task = None
+        if hb["interval"] <= 0:
+            hb["status"] = "off"
+            return
+        if hb["interval"] > 0:
+            async def _loop():
+                try:
+                    while True:
+                        await _heartbeat_once()
+                        await asyncio.sleep(hb["interval"])
+                except asyncio.CancelledError:
+                    pass
+            hb["status"] = "checking"
+            hb_task = asyncio.create_task(_loop())
+
+    def get_heartbeat(request: Request):
+        return _json({
+            "interval": hb["interval"],
+            "status": hb["status"],
+            "last_at": hb["last_at"],
+            "last_status": hb["last_status"],
+            "last_error": hb["last_error"],
+            "latency_ms": hb["latency_ms"],
+            "history": list(hb["history"]),
+        })
 
     # ---------------- 用量统计 ----------------
     def get_usage(request: Request):
@@ -320,6 +423,15 @@ def create_app(data_dir: str | Path) -> Starlette:
         if not path.startswith("/"):
             path = "/" + path
         url = cfg.upstream_base_url.rstrip("/") + path
+        payload_dict = body if isinstance(body, dict) else None
+        if payload_dict is None and isinstance(body, str):
+            try:
+                payload_dict = json.loads(body)
+            except ValueError:
+                payload_dict = None
+        if not isinstance(payload_dict, dict):
+            payload_dict = None
+        model = payload_dict.get("model") if payload_dict else None
         headers = {"Content-Type": "application/json"}
         if cfg.upstream_api_key:
             headers["Authorization"] = "Bearer " + cfg.upstream_api_key
@@ -343,14 +455,19 @@ def create_app(data_dir: str | Path) -> Starlette:
                     if len(lines) >= 300:
                         break
                 await resp.aclose()
+                latency = int((time.monotonic() - t0) * 1000)
+                sse_text = "\n".join(lines)
+                proxy.record_probe(request, path.lstrip("/"), resp.status_code,
+                                   True, model, latency, None, headers, payload,
+                                   sse_text.encode("utf-8"), payload_dict, cfg)
                 return _json({
                     "ok": resp.status_code < 400,
                     "status": resp.status_code,
-                    "latency_ms": int((time.monotonic() - t0) * 1000),
+                    "latency_ms": latency,
                     "stream": True,
                     "lines": n,
                     "content_type": resp.headers.get("content-type", ""),
-                    "body": "\n".join(lines)[:65536],
+                    "body": sse_text[:65536],
                 })
             raw = await resp.aread()
             await resp.aclose()
@@ -358,19 +475,31 @@ def create_app(data_dir: str | Path) -> Starlette:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 text = "<binary> " + raw.hex()
+            latency = int((time.monotonic() - t0) * 1000)
+            proxy.record_probe(request, path.lstrip("/"), resp.status_code,
+                               False, model, latency, None, headers, payload,
+                               raw, payload_dict, cfg)
             return _json({
                 "ok": resp.status_code < 400,
                 "status": resp.status_code,
-                "latency_ms": int((time.monotonic() - t0) * 1000),
+                "latency_ms": latency,
                 "stream": False,
                 "content_type": resp.headers.get("content-type", ""),
                 "body": text[:65536],
             })
         except httpx2.TimeoutException:
+            msg = f"upstream timeout after {cfg.timeout_seconds:g}s"
+            proxy.record_probe(request, path.lstrip("/"), 504, stream, model,
+                               int((time.monotonic() - t0) * 1000), msg,
+                               headers, payload, b"", payload_dict, cfg)
             return _json({"ok": False,
                           "error": f"上游超时（{cfg.timeout_seconds:g}s）"})
         except httpx2.HTTPError as e:
-            return _json({"ok": False, "error": f"{type(e).__name__}: {e}"})
+            msg = f"{type(e).__name__}: {e}"
+            proxy.record_probe(request, path.lstrip("/"), 502, stream, model,
+                               int((time.monotonic() - t0) * 1000), msg,
+                               headers, payload, b"", payload_dict, cfg)
+            return _json({"ok": False, "error": msg})
         finally:
             await client.aclose()
 
@@ -485,6 +614,7 @@ def create_app(data_dir: str | Path) -> Starlette:
             Route("/api/health", health, methods=["GET"]),
             Route("/api/config", get_config, methods=["GET"]),
             Route("/api/config", post_config, methods=["POST"]),
+            Route("/api/heartbeat", get_heartbeat, methods=["GET"]),
             Route("/api/usage", get_usage, methods=["GET"]),
             Route("/api/usage/hour", usage_hour, methods=["GET"]),
             Route("/api/usage/reset", usage_reset, methods=["POST"]),

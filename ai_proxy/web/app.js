@@ -49,9 +49,9 @@ function shortNum(v) {
 
 /* ================= 页面切换 ================= */
 
-$$("nav a").forEach(a => {
+$$("nav a[data-page]").forEach(a => {
   a.addEventListener("click", () => {
-    $$("nav a").forEach(x => x.classList.remove("active"));
+    $$("nav a[data-page]").forEach(x => x.classList.remove("active"));
     a.classList.add("active");
     $$(".page").forEach(p => p.classList.add("hidden"));
     currentPage = a.dataset.page;
@@ -59,13 +59,58 @@ $$("nav a").forEach(a => {
     refreshPage(currentPage);
   });
 });
+$("#nav-group-proxy").addEventListener("click", () => {
+  $("#nav-group-proxy").classList.toggle("open");
+});
 
 function refreshPage(page) {
-  if (page === "overview") loadOverview();
+  if (page === "overview") { loadOverview(); loadHeartbeat(); }
   else if (page === "proxy") { loadConfigForm(); loadProbe(); }
   else if (page === "mcp") loadMcp();
   else if (page === "cache") loadCache();
-  else if (page === "errors") loadErrors();
+}
+
+/* ---- 模型可用性心跳 ---- */
+async function loadHeartbeat() {
+  try {
+    const h = await api("/api/heartbeat");
+    const st = h.status;
+    let cls = "gray", txt = "探测关闭";
+    if (st === "checking") { cls = "amber"; txt = "探测中…"; }
+    else if (st === "ok") { cls = "green"; txt = "可用"; }
+    else if (st === "error") { cls = "red"; txt = "不可用"; }
+    $("#hb-dot").className = "dot " + cls;
+    const badge = $("#hb-badge");
+    badge.className = "badge " + cls;
+    badge.textContent = txt;
+    $("#hb-interval-note").textContent = h.interval > 0
+      ? "每 " + h.interval + " 秒探测一次" : "0 = 关闭";
+    let last = "尚未探测";
+    if (h.last_at) {
+      last = fmtTime(h.last_at);
+      if (h.last_status != null) last += "  ·  HTTP " + h.last_status;
+      if (h.latency_ms != null) last += "  ·  " + h.latency_ms + " ms";
+    }
+    $("#hb-last").textContent = last;
+    const eb = $("#hb-error");
+    if (st === "error" && h.last_error) {
+      eb.textContent = "最近一次探测失败：" + h.last_error;
+      eb.classList.remove("hidden");
+    } else {
+      eb.classList.add("hidden");
+    }
+    const hist = (h.history || []).slice(-12).reverse();
+    $("#hb-history").innerHTML = hist.length
+      ? hist.map(x => {
+          const t = x.at ? fmtTime(x.at).slice(11) : "—";
+          const code = x.status != null ? "HTTP " + x.status + " " : "";
+          const ms = x.latency_ms != null ? x.latency_ms + "ms" : "";
+          const err = (!x.ok && x.error) ? "  " + esc(String(x.error).slice(0, 60)) : "";
+          return `<div class="hb-line ${x.ok ? "ok" : "bad"}">` +
+            `${t}  ${x.ok ? "✓" : "✗"} ${code}${ms}${err}</div>`;
+        }).join("")
+      : '<span class="muted">暂无探测记录</span>';
+  } catch (e) { /* ignore */ }
 }
 
 /* ================= 概览 ================= */
@@ -244,6 +289,7 @@ async function loadConfigForm() {
     $("#f-timeout").value = c.proxy.timeout_seconds;
     $("#f-model").value = c.proxy.model_override;
     $("#f-cache").value = c.proxy.max_cache_entries;
+    $("#f-heartbeat").value = c.proxy.heartbeat_interval_seconds;
     $("#key-hint").textContent = c.proxy.has_api_key
       ? "已配置（加密展示；保持不变则无需重新输入）" : "尚未配置";
     $("#f-proxy-port").value = c.server.proxy_listen_port;
@@ -261,6 +307,7 @@ $("#save-config").addEventListener("click", async () => {
     timeout_seconds: parseFloat($("#f-timeout").value) || 120,
     model_override: $("#f-model").value.trim(),
     max_cache_entries: parseInt($("#f-cache").value, 10) || 20,
+    heartbeat_interval_seconds: parseInt($("#f-heartbeat").value, 10) || 0,
   };
   try {
     await api("/api/config", { method: "POST",
@@ -305,6 +352,20 @@ $("#probe-reset").addEventListener("click", () => {
   $("#probe-body").value = JSON.stringify(PROBE_SAMPLE, null, 2);
   $("#probe-note").textContent = "";
   $("#probe-result").classList.add("hidden");
+});
+
+/* 模型覆盖动态同步到配置验证 body 的 model 字段 */
+$("#f-model").addEventListener("input", () => {
+  const v = $("#f-model").value.trim();
+  const ta = $("#probe-body");
+  if (!v || !ta) return;
+  try {
+    const j = JSON.parse(ta.value);
+    if (j && typeof j === "object" && !Array.isArray(j)) {
+      j.model = v;
+      ta.value = JSON.stringify(j, null, 2);
+    }
+  } catch (e) { /* body 非合法 JSON 时不动 */ }
 });
 
 $("#probe-send").addEventListener("click", async () => {
@@ -426,58 +487,72 @@ $("#mcp-add").addEventListener("click", async () => {
   } catch (e) { toast(e.message, false); }
 });
 
-/* ================= 报文缓存 ================= */
+/* ================= 报文缓存（含错误分析） ================= */
+
+let cacheItems = [];
+let cacheErrOnly = false;
 
 async function loadCache() {
   try {
     const { items, count } = await api("/api/cache?limit=100");
+    cacheItems = items;
     setText("#cache-count", "共 " + count + " 条（按上限自动裁剪）");
-    const tb = $("#cache-tbody");
-    tb.innerHTML = "";
-    for (const it of items) {
-      const tr = document.createElement("tr");
-      tr.className = "clickable";
-      const tok = (it.prompt_tokens != null && it.completion_tokens != null)
-        ? fmtNum(it.prompt_tokens) + " / " + fmtNum(it.completion_tokens) : "—";
-      const badge = it.status == null
-        ? '<span class="badge gray">—</span>'
-        : `<span class="badge ${it.status >= 400 ? "red" : "green"}">${it.status}</span>`;
-      tr.innerHTML =
-        `<td>${fmtTime(it.ts)}</td>` +
-        `<td class="mono path">${esc(it.method)} ${esc(it.path)}</td>` +
-        `<td>${badge}</td>` +
-        `<td>${it.is_stream ? "流式" : "一次性"}</td>` +
-        `<td class="mono">${esc(it.model || "")}</td>` +
-        `<td>${tok}</td>` +
-        `<td>${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
-        `<td>${it.error ? '<span class="warn">⚠ 出错</span>' : ""}</td>`;
-      tr.onclick = () => showCacheDetail(it.id);
-      tb.appendChild(tr);
-    }
-    if (!items.length) tb.innerHTML = '<tr><td colspan="8" class="muted center">暂无缓存记录</td></tr>';
+    renderCacheList();
+    loadErrorStats();
   } catch (e) { toast("加载缓存失败: " + e.message, false); }
 }
 
-let detailId = null;
-async function showCacheDetail(id) {
+async function loadErrorStats() {
   try {
-    const d = await api("/api/cache/" + id);
-    detailId = id;
-    const badge = d.status == null ? "gray" : (d.status >= 400 ? "red" : "green");
-    openModal(
-      `<div class="meta">` +
-      (d.status != null ? `<span class="badge ${badge}">HTTP ${d.status}</span>` : "") +
-      `<span class="mono">${esc(d.method)} ${esc(d.path)}</span>` +
-      `<span class="muted">${fmtTime(d.ts)}</span>` +
-      `<span class="muted">${d.is_stream ? "流式响应" : "一次性响应"}${d.latency_ms != null ? " · " + d.latency_ms + " ms" : ""}</span>` +
-      "</div>" +
-      (d.error ? `<div class="errbox">⚠ 错误信息（上游错误原样透传）<pre class="code">${esc(d.error)}</pre></div>` : "") +
-      "<h4>Request Headers（Key 已加密展示）</h4><pre class=\"code\">" + esc(d.request_headers || "") + "</pre>" +
-      "<h4>Request Body</h4><pre class=\"code\">" + esc(d.request_body || "") + "</pre>" +
-      "<h4>Response Body</h4><pre class=\"code\">" + esc(d.response_body || "") + "</pre>"
-    );
-  } catch (e) { toast(e.message, false); }
+    const { stats } = await api("/api/errors?limit=100");
+    $("#err-stats").innerHTML = stats.by_status.length
+      ? stats.by_status.map(s =>
+          `<div class="chip"><b>${s.s === 0 ? "CONNECTION" : "HTTP " + s.s}</b><span>${s.c} 次</span></div>`
+        ).join("")
+      : '<div class="chip"><b>0</b><span>暂无错误</span></div>';
+    $("#err-paths").innerHTML = stats.by_path.length
+      ? stats.by_path.map(p => `<span class="tag">${esc(p.path)} × ${p.c}</span>`).join("")
+      : "";
+  } catch (e) { /* 统计加载失败不影响列表 */ }
 }
+
+function renderCacheList() {
+  const tb = $("#cache-tbody");
+  tb.innerHTML = "";
+  $$(".cache-detail-row").forEach(r => r.remove());
+  const items = cacheErrOnly
+    ? cacheItems.filter(it => (it.status != null && it.status >= 400) || it.error)
+    : cacheItems;
+  for (const it of items) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    const tok = (it.prompt_tokens != null && it.completion_tokens != null)
+      ? fmtNum(it.prompt_tokens) + " / " + fmtNum(it.completion_tokens) : "—";
+    const badge = it.status == null
+      ? '<span class="badge gray">—</span>'
+      : `<span class="badge ${it.status >= 400 ? "red" : "green"}">${it.status}</span>`;
+    tr.innerHTML =
+      `<td>${fmtTime(it.ts)}</td>` +
+      `<td class="mono path">${esc(it.method)} ${esc(it.path)}</td>` +
+      `<td>${badge}</td>` +
+      `<td>${it.is_stream ? "流式" : "一次性"}</td>` +
+      `<td class="mono">${esc(it.model || "")}</td>` +
+      `<td>${tok}</td>` +
+      `<td>${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
+      `<td>${it.error ? '<span class="warn">⚠ 出错</span>' : ""}</td>`;
+    tr.onclick = () => toggleCacheDetail(tr, it.id);
+    tb.appendChild(tr);
+  }
+  if (!items.length) {
+    tb.innerHTML = '<tr><td colspan="8" class="muted center">' +
+      (cacheErrOnly ? "没有错误记录" : "暂无缓存记录") + "</td></tr>";
+  }
+}
+
+$("#cache-err-only").addEventListener("change", () => {
+  cacheErrOnly = $("#cache-err-only").checked;
+  renderCacheList();
+});
 
 $("#cache-clear").addEventListener("click", async () => {
   if (!confirm("确定清空全部报文缓存？")) return;
@@ -487,69 +562,86 @@ $("#cache-clear").addEventListener("click", async () => {
   } catch (e) { toast(e.message, false); }
 });
 
-/* ================= 错误分析 ================= */
+/* ---- 行展开详情（请求 / 响应固定高度文本框，流式聚合展示）---- */
 
-async function loadErrors() {
+async function toggleCacheDetail(tr, id) {
+  const prev = $("#cache-detail-" + id);
+  if (prev) { prev.remove(); return; }
+  $$(".cache-detail-row").forEach(r => r.remove());
+  const row = document.createElement("tr");
+  row.className = "cache-detail-row";
+  row.innerHTML = '<td colspan="8"><div class="cache-detail" id="cache-detail-' + id +
+    '"><span class="muted">加载中…</span></div></td>';
+  tr.after(row);
   try {
-    const { items, stats } = await api("/api/errors?limit=100");
-    $("#err-stats").innerHTML = stats.by_status.length
-      ? stats.by_status.map(s =>
-          `<div class="chip"><b>${s.s === 0 ? "CONNECTION" : "HTTP " + s.s}</b><span>${s.c} 次</span></div>`
-        ).join("")
-      : '<div class="chip"><b>0</b><span>暂无错误</span></div>';
-    $("#err-paths").innerHTML = stats.by_path.length
-      ? stats.by_path.map(p => `<span class="tag">${esc(p.path)} × ${p.c}</span>`).join("")
-      : "";
-    const tb = $("#err-tbody");
-    tb.innerHTML = "";
-    for (const it of items) {
-      const tr = document.createElement("tr");
-      tr.className = "clickable";
-      tr.innerHTML =
-        `<td>${fmtTime(it.ts)}</td>` +
-        `<td class="mono path">${esc(it.path)}</td>` +
-        `<td><span class="badge red">${it.status == null ? "—" : it.status}</span></td>` +
-        `<td class="mono">${esc(it.model || "")}</td>` +
-        `<td>${it.latency_ms != null ? it.latency_ms + " ms" : "—"}</td>` +
-        `<td class="err-preview">${esc((it.error || "").slice(0, 90))}</td>`;
-      tr.onclick = () => showCacheDetail(it.id);
-      tb.appendChild(tr);
-    }
-    if (!items.length) tb.innerHTML = '<tr><td colspan="6" class="muted center">没有错误记录</td></tr>';
-  } catch (e) { toast("加载错误失败: " + e.message, false); }
-}
-
-/* ================= 模态框 ================= */
-
-function openModal(html) {
-  let m = $("#modal");
-  if (!m) {
-    m = document.createElement("div");
-    m.id = "modal";
-    m.innerHTML =
-      '<div class="modal-mask"></div>' +
-      '<div class="modal-card"><button class="modal-x">✕</button><div class="modal-body"></div></div>';
-    document.body.appendChild(m);
-    m.querySelector(".modal-mask").onclick = closeModal;
-    m.querySelector(".modal-x").onclick = closeModal;
+    const d = await api("/api/cache/" + id);
+    const box = $("#cache-detail-" + id);
+    if (!box) return;
+    const badge = d.status == null ? "gray" : (d.status >= 400 ? "red" : "green");
+    const reqText = prettyJson(d.request_headers) + "\n\n" + prettyJson(d.request_body);
+    const respText = d.is_stream ? aggregateSse(d.response_body) : prettyJson(d.response_body);
+    box.innerHTML =
+      '<div class="detail-meta">' +
+      (d.status != null ? `<span class="badge ${badge}">HTTP ${d.status}</span>` : "") +
+      `<span class="mono">${esc(d.method)} ${esc(d.path)}</span>` +
+      `<span class="muted">${fmtTime(d.ts)}</span>` +
+      `<span class="muted">${d.is_stream ? "流式响应（已聚合）" : "一次性响应"}${d.latency_ms != null ? " · " + d.latency_ms + " ms" : ""}</span>` +
+      (d.error ? `<span class="warn">⚠ ${esc(String(d.error).slice(0, 160))}</span>` : "") +
+      '<button class="btn ghost danger detail-del">✕ 删除此条</button>' +
+      "</div>" +
+      '<div class="detail-grid">' +
+      '<div><div class="detail-label">Request（Headers + Body，Key 已脱敏）</div>' +
+      '<pre class="detail-box">' + esc(reqText) + "</pre></div>" +
+      '<div><div class="detail-label">Response</div>' +
+      '<pre class="detail-box">' + esc(respText) + "</pre></div>" +
+      "</div>";
+    box.querySelector(".detail-del").onclick = async () => {
+      try {
+        await api("/api/cache/" + id, { method: "DELETE" });
+        toast("已删除"); loadCache();
+      } catch (e) { toast(e.message, false); }
+    };
+  } catch (e) {
+    const box = $("#cache-detail-" + id);
+    if (box) box.innerHTML = '<span class="warn">加载失败：' + esc(e.message) + "</span>";
   }
-  m.querySelector(".modal-body").innerHTML =
-    html + '<div class="modal-foot"><button class="btn secondary" id="detail-del">删除此条</button></div>';
-  m.classList.add("show");
-  const del = $("#detail-del");
-  del.onclick = async () => {
-    if (detailId == null) return;
-    try {
-      await api("/api/cache/" + detailId, { method: "DELETE" });
-      closeModal(); toast("已删除");
-      if (currentPage === "cache") loadCache();
-      if (currentPage === "errors") loadErrors();
-    } catch (e) { toast(e.message, false); }
-  };
 }
-function closeModal() {
-  const m = $("#modal");
-  if (m) m.classList.remove("show");
+
+function prettyJson(s) {
+  if (s == null || s === "") return "（空）";
+  try { return JSON.stringify(JSON.parse(s), null, 2); } catch (e) { return String(s); }
+}
+
+function aggregateSse(text) {
+  let content = "";
+  let usage = null;
+  let errObj = null;
+  for (const line of String(text || "").split("\n")) {
+    const t = line.trim();
+    if (!t.startsWith("data:")) continue;
+    const data = t.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    let obj;
+    try { obj = JSON.parse(data); } catch (e) { continue; }
+    if (!obj || typeof obj !== "object") continue;
+    if (obj.error) { errObj = obj.error; continue; }
+    if (obj.usage && typeof obj.usage === "object") usage = obj.usage;
+    for (const ch of obj.choices || []) {
+      if (!ch || typeof ch !== "object") continue;
+      const delta = ch.delta || {};
+      if (typeof delta.content === "string") content += delta.content;
+      if (ch.message && typeof ch.message.content === "string") content += ch.message.content;
+    }
+  }
+  let out = content || "（无可聚合内容）";
+  if (usage) {
+    out += "\n\n--- usage ---\n" +
+      "prompt_tokens: " + (usage.prompt_tokens ?? "—") +
+      "\ncompletion_tokens: " + (usage.completion_tokens ?? "—") +
+      "\ntotal_tokens: " + (usage.total_tokens ?? "—");
+  }
+  if (errObj) out += (content ? "\n\n" : "") + "--- error ---\n" + JSON.stringify(errObj, null, 2);
+  return out;
 }
 
 /* ================= 侧栏信息 + 自动刷新 ================= */
@@ -568,8 +660,13 @@ setInterval(() => {
   if (currentPage === "overview") loadOverview();
   else if (currentPage === "mcp") loadMcp();
   else if (currentPage === "cache") loadCache();
-  else if (currentPage === "errors") loadErrors();
 }, 30000);
+
+/* 心跳状态在概览页每 5 秒刷新一次 */
+setInterval(() => {
+  if (document.hidden || currentPage !== "overview") return;
+  loadHeartbeat();
+}, 5000);
 
 loadServerInfo();
 refreshPage("overview");

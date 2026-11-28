@@ -18,10 +18,12 @@
     <div class="brand-sub">LLM GATEWAY CONSOLE</div>
     <nav>
       <a data-page="overview" class="active">◈ 概览</a>
-      <a data-page="proxy">⚙ 代理设置</a>
+      <a class="nav-group open" id="nav-group-proxy"><span class="arrow">▸</span>⚙ 模型代理</a>
+      <div class="nav-sub">
+        <a data-page="proxy">代理设置</a>
+        <a data-page="cache">报文缓存</a>
+      </div>
       <a data-page="mcp">⌬ MCP 服务</a>
-      <a data-page="cache">▤ 报文缓存</a>
-      <a data-page="errors">⚠ 错误分析</a>
     </nav>
     <div class="side-foot">
       <div id="port-info">—</div>
@@ -41,6 +43,20 @@
         <div class="card stat"><div class="stat-label">本月 请求</div><div class="stat-value" id="st-month-reqs">—</div><div class="stat-sub" id="st-month-err-sub"></div></div>
         <div class="card stat"><div class="stat-label">历史 TOKENS</div><div class="stat-value" id="st-all-tokens">—</div><div class="stat-sub" id="st-all-reqs-sub"></div></div>
         <div class="card stat"><div class="stat-label">历史 请求</div><div class="stat-value" id="st-all-reqs">—</div><div class="stat-sub" id="st-all-err-sub"></div></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2>模型可用性</h2>
+          <span class="muted mono" id="hb-interval-note"></span>
+        </div>
+        <div class="meta">
+          <span class="dot gray" id="hb-dot"></span>
+          <span class="badge gray" id="hb-badge">—</span>
+          <span class="muted" id="hb-last"></span>
+        </div>
+        <div id="hb-error" class="errbox hidden"></div>
+        <div id="hb-history" class="mono"></div>
       </div>
 
       <div class="card">
@@ -96,8 +112,13 @@
           </div>
           <div>
             <label>模型覆盖（可选）</label>
-            <input id="f-model" type="text" placeholder="留空 = 透传客户端 model">
+            <input id="f-model" type="text" placeholder="留空 = 透传客户端 model，输入时同步到下方测试 body">
           </div>
+        </div>
+        <div class="field">
+          <label>模型可用性探测间隔（秒）</label>
+          <input id="f-heartbeat" type="number" min="0" step="5">
+          <div class="hint">每 N 秒向上游发送一次最小 ping 请求，探测模型可用性（结果展示在「概览」），保存即时生效；0 = 关闭。探测请求不进入报文缓存、不计入 token 用量</div>
         </div>
         <div class="field grid2">
           <div>
@@ -191,34 +212,25 @@
       </div>
     </section>
 
-    <!-- ============ 报文缓存 ============ -->
+    <!-- ============ 报文缓存（含错误分析） ============ -->
     <section id="page-cache" class="page hidden">
       <h1><span class="h1-accent">CACHE</span> 报文缓存 <span class="muted" id="cache-count"></span></h1>
-      <div class="card">
-        <div class="card-head">
-          <h2>最近请求 / 响应</h2>
-          <button class="btn ghost danger" id="cache-clear">✕ 清空缓存</button>
-        </div>
-        <table class="table">
-          <thead><tr><th>时间</th><th>请求</th><th>状态</th><th>模式</th><th>模型</th><th>Token (P/C)</th><th>耗时</th><th></th></tr></thead>
-          <tbody id="cache-tbody"></tbody>
-        </table>
-      </div>
-      <p class="muted note">点击任意一行查看完整请求头 / 请求体 / 响应体（Bearer Key 已加密展示）。</p>
-    </section>
-
-    <!-- ============ 错误分析 ============ -->
-    <section id="page-errors" class="page hidden">
-      <h1><span class="h1-accent">ERRORS</span> 错误分析</h1>
       <div class="chips" id="err-stats"></div>
       <div class="tags" id="err-paths"></div>
       <div class="card">
-        <div class="card-head"><h2>最近错误（上游错误原样透传至下游）</h2></div>
+        <div class="card-head">
+          <h2>最近请求 / 响应（上游错误原样透传）</h2>
+          <div class="head-right">
+            <label class="filter-toggle"><input type="checkbox" id="cache-err-only">仅显示错误</label>
+            <button class="btn ghost danger" id="cache-clear">✕ 清空缓存</button>
+          </div>
+        </div>
         <table class="table">
-          <thead><tr><th>时间</th><th>路径</th><th>状态</th><th>模型</th><th>耗时</th><th>错误摘要</th></tr></thead>
-          <tbody id="err-tbody"></tbody>
+          <thead><tr><th>时间</th><th>请求</th><th>状态</th><th>模式</th><th>模型</th><th>Token (P/C)</th><th>耗时</th><th>错误</th></tr></thead>
+          <tbody id="cache-tbody"></tbody>
         </table>
       </div>
+      <p class="muted note">点击任意一行展开请求 / 响应正文（流式响应聚合后展示，Authorization 已脱敏）。</p>
     </section>
 
   </main>

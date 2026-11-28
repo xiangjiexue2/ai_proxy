@@ -29,6 +29,7 @@ class ProxyConfig:
     timeout_seconds: float = 120.0
     model_override: str = ""         # 非空时替换请求中的 model
     max_cache_entries: int = 20      # 报文缓存上限（条）
+    heartbeat_interval_seconds: int = 0  # 模型可用性探测间隔（秒），0 = 关闭
 
 
 @dataclass
@@ -64,6 +65,7 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
         timeout_seconds=float(p.get("timeout_seconds", 120.0)),
         model_override=str(p.get("model_override", "")),
         max_cache_entries=max(1, int(p.get("max_cache_entries", 20))),
+        heartbeat_interval_seconds=max(0, min(86400, int(p.get("heartbeat_interval_seconds", 0) or 0))),
     )
     services: list[McpService] = []
     for s in data.get("mcp_services", []) or []:
@@ -190,6 +192,8 @@ class ConfigStore:
             p.model_override = str(data["model_override"]).strip()
         if "max_cache_entries" in data:
             p.max_cache_entries = max(1, min(500, int(data["max_cache_entries"])))
+        if "heartbeat_interval_seconds" in data:
+            p.heartbeat_interval_seconds = max(0, min(86400, int(data["heartbeat_interval_seconds"] or 0)))
         return p
 
     def update_server(self, data: dict[str, Any]) -> None:

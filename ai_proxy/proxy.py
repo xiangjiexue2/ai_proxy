@@ -71,6 +71,37 @@ def _ms(t0: float) -> int:
     return int((time.monotonic() - t0) * 1000)
 
 
+def agg_sse(text: str) -> tuple[int, int, dict | None]:
+    """聚合 SSE 文本，返回 (CJK 字符数, 非 CJK 字符数, usage)。"""
+    cjk = other = 0
+    usage: dict | None = None
+    for line in text.split("\n"):
+        t = line.strip()
+        if not t.startswith("data:"):
+            continue
+        data = t[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(data)
+        except ValueError:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        u = chunk.get("usage")
+        if isinstance(u, dict):
+            usage = u
+        for ch in chunk.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            delta = (ch.get("delta") or {}).get("content")
+            if isinstance(delta, str):
+                a, b = _count(delta)
+                cjk += a
+                other += b
+    return cjk, other, usage
+
+
 class ProxyHandler:
     def __init__(self, config_store: ConfigStore, data_store: DataStore):
         self.cfg = config_store
@@ -253,6 +284,44 @@ class ProxyHandler:
                     await closer()
                 except Exception:
                     pass
+
+    def record_probe(self, request, path: str, status: int, is_stream: bool,
+                     model: str | None, latency_ms: int, error: str | None,
+                     headers: dict, body: bytes, response_bytes: bytes,
+                     payload: dict | None, cfg) -> None:
+        """手动测试（probe）请求同样计入缓存与 token 统计。"""
+        try:
+            today = date.today().isoformat()
+            prompt_t: int | None = None
+            completion_t: int | None = None
+            if error is None and status < 400:
+                if is_stream:
+                    cjk, other, usage = agg_sse(response_bytes.decode("utf-8", "replace"))
+                    if usage:
+                        prompt_t = int(usage.get("prompt_tokens") or 0) or None
+                        completion_t = int(usage.get("completion_tokens") or 0) or None
+                    if not prompt_t and not completion_t:
+                        prompt_t = estimate_prompt_tokens(payload)
+                        completion_t = cjk + (other + 3) // 4
+                else:
+                    try:
+                        j = json.loads(response_bytes.decode("utf-8", "replace"))
+                        u = (j or {}).get("usage") or {}
+                        prompt_t = int(u.get("prompt_tokens") or 0) or None
+                        completion_t = int(u.get("completion_tokens") or 0) or None
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+                    if prompt_t is None:
+                        prompt_t = estimate_prompt_tokens(payload)
+                    if completion_t is None:
+                        completion_t = 0
+                self.db.record_usage(today, model or "unknown", prompt_t,
+                                     completion_t, False)
+            self._record(request, path, status, is_stream, model,
+                         prompt_t, completion_t, latency_ms, error,
+                         headers, body, response_bytes, cfg)
+        except Exception:
+            pass
 
     # ---------- 辅助 ----------
     @staticmethod
