@@ -61,14 +61,18 @@ def create_app(data_dir: str | Path) -> Starlette:
 
     @asynccontextmanager
     async def lifespan(_):
+        nonlocal mcp_tools_task
         mcp.bind_loop(asyncio.get_running_loop(), root)
         mcp.auto_start()
         await _sync_proxy_server()
         await _sync_mcp_proxies()
         await _apply_heartbeat_interval(config_store.config.proxy.heartbeat_interval_seconds)
+        mcp_tools_task = asyncio.create_task(_mcp_tools_loop())
         try:
             yield
         finally:
+            if mcp_tools_task and not mcp_tools_task.done():
+                mcp_tools_task.cancel()
             for _sid in list(mcp_proxies.keys()):
                 await _stop_mcp_proxy(_sid)
             if hb_task and not hb_task.done():
@@ -99,6 +103,7 @@ def create_app(data_dir: str | Path) -> Starlette:
                 "model_override": p.model_override,
                 "max_cache_entries": p.max_cache_entries,
                 "heartbeat_interval_seconds": p.heartbeat_interval_seconds,
+                "extra_headers": {k: mask_key(v) for k, v in p.extra_headers.items()},
             },
             "server": {
                 "version": __version__,
@@ -345,6 +350,9 @@ def create_app(data_dir: str | Path) -> Starlette:
         if not isinstance(proxy_data, dict):
             raise HTTPException(400, "需要 proxy 对象")
         p = config_store.config.proxy
+        eh = proxy_data.get("extra_headers")
+        if eh is not None and (not isinstance(eh, dict) or len(eh) > 32):
+            raise HTTPException(400, "通用 headers 需为 Key/Value 对象（最多 32 对）")
         if "upstream_api_key" in proxy_data:
             v = str(proxy_data["upstream_api_key"]).strip()
             if "*" in v:
@@ -476,6 +484,76 @@ def create_app(data_dir: str | Path) -> Starlette:
             "history": list(hb["history"]),
         })
 
+    # ---------------- MCP 工具数量探测（tools/list） ----------------
+    mcp_tools: dict[str, dict] = {}  # svc_id -> {"count", "names", "at"}
+    mcp_tools_task: asyncio.Task | None = None
+
+    async def _mcp_tools_probe_one(svc) -> dict | None:
+        """向运行中的 MCP 服务发 initialize + tools/list，返回工具统计。"""
+        base = f"http://127.0.0.1:{svc.port}/mcp"
+        hdrs = {"Accept": "application/json, text/event-stream"}
+        client = httpx2.AsyncClient(timeout=5.0)
+        try:
+            r1 = await client.post(base, json={
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2025-03-26", "capabilities": {},
+                           "clientInfo": {"name": "ai_proxy",
+                                          "version": __version__}}},
+                headers=hdrs)
+            sess = r1.headers.get("mcp-session-id")
+            if sess:
+                hdrs["mcp-session-id"] = sess
+            await client.post(base, json={"jsonrpc": "2.0",
+                                          "method": "notifications/initialized"},
+                              headers=hdrs)
+            r2 = await client.post(base, json={
+                "jsonrpc": "2.0", "id": 2, "method": "tools/list",
+                "params": {}}, headers=hdrs)
+            obj = None
+            ct = r2.headers.get("content-type", "")
+            if "application/json" in ct:
+                try:
+                    cand = json.loads(r2.text)
+                    if isinstance(cand, dict) and cand.get("id") == 2:
+                        obj = cand
+                except ValueError:
+                    obj = None
+            else:
+                for line in r2.text.split("\n"):
+                    if not line.startswith("data:"):
+                        continue
+                    try:
+                        cand = json.loads(line[5:].strip())
+                    except ValueError:
+                        continue
+                    if isinstance(cand, dict) and cand.get("id") == 2:
+                        obj = cand
+                        break
+            if obj and isinstance(obj.get("result"), dict):
+                tools = obj["result"].get("tools") or []
+                names = [str(t.get("name", "")) for t in tools
+                         if isinstance(t, dict)]
+                return {"count": len(names), "names": names,
+                        "at": time.time()}
+            return None
+        except Exception:
+            return None
+        finally:
+            await client.aclose()
+
+    async def _mcp_tools_loop():
+        while True:
+            running = [s for s in config_store.config.mcp_services
+                       if s.port and mcp.status_of(s.id) == "running"]
+            for s in running:
+                r = await _mcp_tools_probe_one(s)
+                if r:
+                    mcp_tools[s.id] = r
+            for sid in list(mcp_tools):
+                if not any(s.id == sid for s in running):
+                    mcp_tools.pop(sid, None)
+            await asyncio.sleep(30)
+
     # ---------------- 用量统计 ----------------
     def get_usage(request: Request):
         days = max(1, min(_int_param(request, "days", 14), 365))
@@ -597,9 +675,12 @@ def create_app(data_dir: str | Path) -> Starlette:
         if not isinstance(payload_dict, dict):
             payload_dict = None
         model = payload_dict.get("model") if payload_dict else None
+        # 与转发一致的 header 优先级：通用 headers > Bearer Key
         headers = {"Content-Type": "application/json"}
         if cfg.upstream_api_key:
             headers["Authorization"] = "Bearer " + cfg.upstream_api_key
+        for k, v in (cfg.extra_headers or {}).items():
+            headers[k] = v
         stream = bool(data.get("stream")) or (
             isinstance(body, dict) and bool(body.get("stream"))
         )
@@ -670,7 +751,10 @@ def create_app(data_dir: str | Path) -> Starlette:
 
     # ---------------- MCP 服务 ----------------
     def mcp_list(request: Request):
-        return _json({"items": mcp.list_services()})
+        items = mcp.list_services()
+        for it in items:
+            it["tools"] = mcp_tools.get(it["id"])
+        return _json({"items": items})
 
     async def mcp_create(request: Request):
         try:

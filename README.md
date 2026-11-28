@@ -11,10 +11,11 @@
 | 流式转发 | OpenAI 兼容 `/chat/completions` 转发（客户端入口路径不带 `/v1` 前缀，上游 Base URL 含不含 `/v1` 均可），SSE 流式**逐行增量透传**（上游每产出一行立即下发客户端，不等整包返回）；可配置 Bearer Key、超时、模型覆盖 |
 | Disable 证书 | 一键关闭上游 SSL 证书校验（自签名 / 内网网关场景） |
 | 按天用量 | 按天、按模型记录 prompt / completion tokens 与请求、错误数；优先取上游 `usage` 字段，缺失时本地估算（CJK 感知） |
-| 报文缓存 | 保留最近 N 次请求/响应（上限可配），报文全文存储；Authorization 自动脱敏；用于事后查找报错 |
+| 报文缓存 | 保留最近 N 次请求/响应（上限可配），报文全文存储；Authorization 等敏感头自动脱敏；用于事后查找报错 |
+| 通用 Headers | 可配置多对 Key/Value，强制覆盖下游客户端发送的同名 header；优先级：通用 headers > Bearer Key > 下游 headers；未配置的 header 原样透传 |
 | 错误分析 | 汇总 4xx/5xx 与连接异常，按状态码 / 路径统计 |
-| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、随时启停/重启、随 ai_proxy 自启动；日志**持久化**到 SQLite（与转发服务同库），按最近 N 行滚动保留（N 页面可配），重启 ai_proxy 后仍可回看；可选配置**代理端口**——客户端经代理端口访问，ai_proxy 透明转发（SSE 流式增量透传）并缓存请求/响应报文，在「MCP 服务 → 报文缓存」页查看 |
-| Web 配置端 | 启动时用 `--port` 指定控制台端口，浏览器访问本机即可；转发服务可另配监听端口（免重启即时生效）；所有配置保存后**即时生效**；14 天用量堆叠图、按模型统计 |
+| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、随时启停/重启、随 ai_proxy 自启动；日志**持久化**到 SQLite（与转发服务同库），按最近 N 行滚动保留（N 页面可配），重启 ai_proxy 后仍可回看；可选配置**代理端口**——客户端经代理端口访问，ai_proxy 透明转发（SSE 流式增量透传）并缓存请求/响应报文，在「MCP 服务 → 报文缓存」页查看；服务卡片显示 **工具数量**（后台定期经 MCP 协议 `tools/list` 探测，悬停可见工具名） |
+| Web 配置端 | 启动时用 `--port` 指定控制台端口，浏览器访问本机即可；转发服务可另配监听端口（免重启即时生效）；所有配置保存后**即时生效**；14 天用量堆叠图、按模型统计；侧边栏实时显示 SYSTEM/LLM 状态（5 秒刷新，后端断开显示 SYSTEM OFFLINE） |
 | 加密持久化 | 配置经 Fernet 加密（AES-CBC + HMAC）存于 `data/config.enc`，密钥 `data/key.key`（0600）；统计存 SQLite `data/ai_proxy.db`。**全程无明文 txt/json** |
 
 ## 快速开始
@@ -61,10 +62,11 @@ python3 -m venv .venv
 
 ### 运行环境（虚拟环境 Python）
 
-「代理设置 → 运行环境」可指定虚拟环境的 Python 地址（venv 目录或 python 完整路径，如 `.venv/Scripts/python.exe` / `.venv/bin/python`）：
+「整体设置 → 运行环境」可指定虚拟环境的 Python 地址（venv 目录或 python 完整路径，如 `.venv/Scripts/python.exe` / `.venv/bin/python`）：
 
 - 保存后**下次 MCP 服务启动**（file 模式）用该解释器直接拉起服务（等价于用虚拟环境内 python 启动，不依赖 activate）
 - 留空则沿用当前运行 ai_proxy 的解释器
+- ai_proxy 进程自身（控制台 + 模型代理服务）使用的 python 由启动命令决定，希望它也跑在该环境时直接用环境内 python 启动即可
 - 填错路径（文件/目录不存在）会被拒绝保存
 
 ## MCP 服务（直接调用现有文件）
@@ -113,4 +115,4 @@ python -m ai_proxy --port 8700
 - **自签名证书报错**：关闭「校验 SSL 证书」。
 - **流式中途断了**：到「报文缓存 / 错误分析」查看完整请求/响应与错误信息。
 - **端口被占用**：控制台端口被占 → 换 `--port`；转发端口被占 → 改「转发服务端口」（保存时会校验占用并拒绝）。
-- **换机器 / 迁移**：把整个 `ai_proxy/` 目录拷走即可（含 `data/`）；新机器重建虚拟环境 `pip install -r requirements.txt` 后用 venv 内 python 启动（或把该路径填进「运行环境」）。
+- **换机器 / 迁移**：把整个 `ai_proxy/` 目录拷走即可（含 `data/`）；新机器重建虚拟环境 `pip install -r requirements.txt` 后用 venv 内 python 启动（或把该路径填进「整体设置 → 运行环境」）。

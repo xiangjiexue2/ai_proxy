@@ -265,6 +265,15 @@ h4 { margin: 18px 0 8px; font-family: var(--mono); font-size: 11px; font-weight:
   font-family: var(--mono); cursor: pointer;
 }
 .filter-select:focus { outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12); }
+textarea {
+  width: 100%; box-sizing: border-box; background: rgba(255, 255, 255, 0.85);
+  border: 1px solid rgba(16, 32, 60, 0.18); border-radius: 10px; padding: 9px 11px;
+  font-size: 12.5px; color: var(--text); font-family: var(--mono); line-height: 1.7;
+  resize: vertical;
+}
+textarea:focus {
+  outline: none; border-color: var(--blue); box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.12);
+}
 
 /* ---------- MCP ---------- */
 .mcp-card { margin-bottom: 14px; }

@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ai_proxy // 控制台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23dbeafe'/%3E%3Cpath d='M30 66 L50 30 L70 66 M37 54 H63' stroke='%232563eb' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=4">
+<link rel="stylesheet" href="/static/style.css?v=5">
 </head>
 <body>
 <div class="bg-grid"></div>
@@ -28,6 +28,7 @@
         <a data-page="mcp">服务设置</a>
         <a data-page="mcp-cache">报文缓存</a>
       </div>
+      <a data-page="server">☰ 整体设置</a>
     </nav>
     <div class="side-foot">
       <div id="port-info">—</div>
@@ -125,6 +126,11 @@
           <input id="f-heartbeat" type="number" min="0" step="5">
           <div class="hint">每 N 秒向上游发送一次最小 ping 请求，探测模型可用性（结果展示在「概览」），保存即时生效；0 = 关闭。探测请求不进入报文缓存、不计入 token 用量</div>
         </div>
+        <div class="field">
+          <label>通用 Headers（Key: Value，每行一对）</label>
+          <textarea id="f-headers" rows="3" spellcheck="false" placeholder="X-Title: my-app&#10;X-Region: cn"></textarea>
+          <div class="hint">强制覆盖下游客户端发送的同名 header；整体优先级：通用 headers &gt; Bearer Key &gt; 下游 headers；未配置的 header 原样透传。值以脱敏形式展示，保持不变即保留原值</div>
+        </div>
         <div class="field grid2">
           <div>
             <label>报文缓存上限（条）</label>
@@ -141,16 +147,6 @@
           <button class="btn" id="save-config">保存配置（即时生效）</button>
           <span class="saved-note">加密存储 · 无明文落盘</span>
         </div>
-      </div>
-
-      <div class="card form">
-        <div class="card-head"><h2>运行环境</h2><span class="muted">用于拉起 MCP 服务与自重启进程</span></div>
-        <div class="field">
-          <label>虚拟环境 PYTHON（可选）</label>
-          <input id="f-venv" type="text" placeholder="如 C:/xxx/.venv 或 C:/xxx/.venv/Scripts/python.exe">
-          <div class="hint">可填 venv 目录（自动定位其 python）或 python 完整路径；留空则使用当前运行 ai_proxy 的解释器。MCP file 模式启动用该解释器直接拉起服务。</div>
-        </div>
-        <div class="actions"><button class="btn" id="save-venv">保存运行环境</button></div>
       </div>
 
       <div class="card form">
@@ -251,6 +247,24 @@
       <p class="muted">点击行展开请求 / 响应全文（Authorization 已脱敏）。仅当 MCP 服务配置了代理端口、客户端经该端口访问时才会捕获报文。</p>
     </section>
 
+    <!-- ============ 整体设置 ============ -->
+    <section id="page-server" class="page hidden">
+      <h1><span class="h1-accent">RUNTIME</span> 整体设置</h1>
+      <div class="card form">
+        <div class="card-head"><h2>运行环境</h2><span class="muted">用于拉起 MCP 服务子进程</span></div>
+        <div class="field">
+          <label>虚拟环境 PYTHON（可选）</label>
+          <input id="f-venv" type="text" placeholder="如 C:/xxx/.venv 或 C:/xxx/.venv/Scripts/python.exe">
+          <div class="hint">可填 venv 目录（自动定位其 python）或 python 完整路径；留空则使用当前运行 ai_proxy 的解释器。MCP file 模式启动用该解释器直接拉起服务。</div>
+        </div>
+        <div class="field">
+          <h4>说明</h4>
+          <div class="hint" style="line-height:1.9">MCP 服务（file 模式）的启动命令形如 <code class="mono" style="white-space:normal">&lt;该 python&gt; -m uvicorn &lt;文件&gt;:&lt;属性&gt; --host … --port …</code>，即 MCP 服务运行在此虚拟环境中。<br>ai_proxy 进程自身（控制台 + 模型代理服务）使用的 python 由启动命令决定——若希望它也运行在该虚拟环境，直接用该环境内的 python 启动 ai_proxy 即可。</div>
+        </div>
+        <div class="actions"><button class="btn" id="save-venv">保存运行环境</button></div>
+      </div>
+    </section>
+
     <!-- ============ 报文缓存（含错误分析） ============ -->
     <section id="page-cache" class="page hidden">
       <h1><span class="h1-accent">CACHE</span> 报文缓存 <span class="muted" id="cache-count"></span></h1>
@@ -275,6 +289,6 @@
   </main>
 </div>
 <div id="toast"></div>
-<script src="/static/app.js?v=4"></script>
+<script src="/static/app.js?v=5"></script>
 </body>
 </html>

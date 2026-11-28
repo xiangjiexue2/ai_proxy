@@ -136,12 +136,15 @@ class ProxyHandler:
 
         is_stream = bool(isinstance(payload, dict) and payload.get("stream"))
 
+        # Header 优先级：通用 headers（最高）> Bearer Key > 下游透传
         headers = {
-            k: v for k, v in request.headers.items()
+            k.lower(): v for k, v in request.headers.items()
             if k.lower() not in SKIP_REQUEST_HEADERS
         }
         if cfg.upstream_api_key:
             headers["authorization"] = f"Bearer {cfg.upstream_api_key}"
+        for k, v in (cfg.extra_headers or {}).items():
+            headers[k.lower()] = v
 
         t0 = time.monotonic()
         today = date.today().isoformat()
@@ -334,13 +337,18 @@ class ProxyHandler:
     def _record(self, request, path, status, is_stream, model,
                 prompt_t, completion_t, latency_ms, error, headers,
                 body, response_bytes, cfg) -> None:
-        # 统一处理所有大小写变体（Authorization/authorization/…），
-        # 避免残留未脱敏的真实 Key
-        h = {k: v for k, v in headers.items() if k.lower() != "authorization"}
-        auth = next((v for k, v in headers.items() if k.lower() == "authorization"), None)
-        if auth:
-            key = auth[7:] if auth.lower().startswith("bearer ") else auth
-            h["authorization"] = "Bearer " + mask_key(key)
+        # 脱敏：authorization 归一为小写单条；其余敏感键（含 key/token/secret）
+        # 同样脱敏，避免残留未脱敏的真实 Key
+        h: dict[str, str] = {}
+        for k, v in headers.items():
+            lk = k.lower()
+            if lk == "authorization":
+                key = v[7:] if v.lower().startswith("bearer ") else v
+                h["authorization"] = "Bearer " + mask_key(key)
+            elif any(t in lk for t in ("key", "token", "secret")):
+                h[lk] = mask_key(v)
+            else:
+                h[lk] = v
         body_s = (
             body.decode("utf-8", "replace")
             if isinstance(body, (bytes, bytearray))

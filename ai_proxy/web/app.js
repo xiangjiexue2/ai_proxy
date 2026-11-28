@@ -15,7 +15,17 @@ function esc(s) {
 function setText(sel, v) { const el = $(sel); if (el) el.textContent = v; }
 
 async function api(path, opts = {}) {
-  const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 6000);
+  let res;
+  try {
+    res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts, signal: ctrl.signal });
+  } catch (e) {
+    clearTimeout(timer);
+    if (e && e.name === "AbortError") throw new Error("请求超时（后端未响应）");
+    throw e;
+  }
+  clearTimeout(timer);
   if (!res.ok) {
     let msg = "HTTP " + res.status;
     try { const j = await res.json(); msg = j.detail || msg; } catch (e) {}
@@ -71,6 +81,7 @@ function refreshPage(page) {
   else if (page === "proxy") { loadConfigForm(); loadProbe(); }
   else if (page === "mcp") loadMcp();
   else if (page === "mcp-cache") loadMcpCache();
+  else if (page === "server") loadConfigForm();
   else if (page === "cache") loadCache();
 }
 
@@ -312,11 +323,27 @@ async function loadConfigForm() {
     $("#f-model").value = c.proxy.model_override;
     $("#f-cache").value = c.proxy.max_cache_entries;
     $("#f-heartbeat").value = c.proxy.heartbeat_interval_seconds;
+    $("#f-headers").value = Object.entries(c.proxy.extra_headers || {})
+      .map(([k, v]) => k + ": " + v).join("\n");
     $("#key-hint").textContent = c.proxy.has_api_key
       ? "已配置（加密展示；保持不变则无需重新输入）" : "尚未配置";
     $("#f-proxy-port").value = c.server.proxy_listen_port;
     $("#f-venv").value = c.server.venv_python;
   } catch (e) { toast("加载配置失败: " + e.message, false); }
+}
+
+/* 解析「Key: Value 每行一对」的通用 headers（# 开头为注释行） */
+function parseHeaderLines(text) {
+  const out = {};
+  for (const raw of String(text || "").split("\n")) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const i = line.indexOf(":");
+    if (i <= 0) continue;
+    const k = line.slice(0, i).trim();
+    if (k) out[k] = line.slice(i + 1).trim();
+  }
+  return out;
 }
 
 $("#save-config").addEventListener("click", async () => {
@@ -330,6 +357,7 @@ $("#save-config").addEventListener("click", async () => {
     model_override: $("#f-model").value.trim(),
     max_cache_entries: parseInt($("#f-cache").value, 10) || 20,
     heartbeat_interval_seconds: parseInt($("#f-heartbeat").value, 10) || 0,
+    extra_headers: parseHeaderLines($("#f-headers").value),
   };
   try {
     await api("/api/config", { method: "POST",
@@ -467,7 +495,8 @@ function mcpCard(s) {
   let dot = "gray", st = "STOPPED";
   if (s.status === "running") {
     dot = s.healthy ? "green" : "amber";
-    st = s.healthy ? "RUNNING · PORT OK" : "RUNNING · PORT DOWN";
+    st = s.healthy ? "RUNNING  PORT OK" : "RUNNING  PORT DOWN";
+    if (s.tools && s.tools.count != null) st += "  TOOLS ×" + s.tools.count;
   } else if (s.status.startsWith("exited")) {
     dot = "red";
     st = "EXITED" + (s.exit_code != null ? " (" + s.exit_code + ")" : "");
@@ -477,7 +506,7 @@ function mcpCard(s) {
     '<div class="mcp-head">' +
     `<span class="dot ${dot}"></span>` +
     '<div class="mcp-title">' +
-    `<div class="mcp-name">${esc(s.name)}<span class="mcp-status muted">${esc(st)}</span></div>` +
+    `<div class="mcp-name">${esc(s.name)}<span class="mcp-status muted"${s.tools && s.tools.names && s.tools.names.length ? ` title="${esc(s.tools.names.join(", "))}"` : ""}>${esc(st)}</span></div>` +
     `<div class="mcp-cmd mono">${esc(s.file || s.command)}${s.port ? "　: " + s.port : ""}${s.host === "0.0.0.0" ? "　@0.0.0.0" : ""}${s.proxy_port ? "　PROXY : " + s.proxy_port : ""}${s.enabled ? "　AUTO-START" : ""}　LOG×${s.log_lines}</div>` +
     "</div>" +
     '<div class="mcp-actions">' +
@@ -492,7 +521,11 @@ function mcpCard(s) {
   const act = name => el.querySelector('[data-act="' + name + '"]');
   const bStart = act("start"), bStop = act("stop"), bRestart = act("restart");
   if (bStart) bStart.onclick = async () => {
-    try { await api(`/api/mcp/${s.id}/start`, { method: "POST" }); toast("已启动"); loadMcp(); }
+    try {
+      await api(`/api/mcp/${s.id}/start`, { method: "POST" });
+      toast("已启动"); loadMcp();
+      setTimeout(loadMcp, 2500); // 延迟复检：等服务端口就绪后状态变绿
+    }
     catch (e) { toast(e.message, false); }
   };
   if (bStop) bStop.onclick = async () => {
@@ -500,7 +533,11 @@ function mcpCard(s) {
     catch (e) { toast(e.message, false); }
   };
   if (bRestart) bRestart.onclick = async () => {
-    try { await api(`/api/mcp/${s.id}/restart`, { method: "POST" }); toast("已重启"); loadMcp(); }
+    try {
+      await api(`/api/mcp/${s.id}/restart`, { method: "POST" });
+      toast("已重启"); loadMcp();
+      setTimeout(loadMcp, 2500); // 延迟复检：等服务端口就绪后状态变绿
+    }
     catch (e) { toast(e.message, false); }
   };
   act("log").onclick = async () => {
@@ -807,13 +844,13 @@ setInterval(() => {
   else if (currentPage === "mcp") loadMcp();
   else if (currentPage === "mcp-cache") loadMcpCache();
   else if (currentPage === "cache") loadCache();
-  if (currentPage !== "mcp") refreshSysLine();
 }, 30000);
 
-/* 心跳状态每 5 秒刷新：侧边栏指示全页面可见，概览页卡片随之更新 */
+/* 心跳与系统状态每 5 秒刷新（全页面）：后端恢复后 5 秒内侧边栏自动回到 ONLINE */
 setInterval(() => {
   if (document.hidden) return;
   loadHeartbeatLine();
+  refreshSysLine();
   if (currentPage === "overview") loadHeartbeat();
 }, 5000);
 

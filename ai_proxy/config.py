@@ -30,6 +30,7 @@ class ProxyConfig:
     model_override: str = ""         # 非空时替换请求中的 model
     max_cache_entries: int = 20      # 报文缓存上限（条）
     heartbeat_interval_seconds: int = 0  # 模型可用性探测间隔（秒），0 = 关闭
+    extra_headers: dict[str, str] = field(default_factory=dict)  # 通用 headers（优先级最高）
 
 
 @dataclass
@@ -54,6 +55,16 @@ class AppConfig:
     mcp_services: list[McpService] = field(default_factory=list)
 
 
+def _decode_extra_headers(v: Any) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if isinstance(v, dict):
+        for k, x in v.items():
+            k = str(k).strip()
+            if k:
+                out[k] = str(x)
+    return out
+
+
 def _encode_config(cfg: AppConfig) -> dict[str, Any]:
     return asdict(cfg)
 
@@ -68,6 +79,7 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
         model_override=str(p.get("model_override", "")),
         max_cache_entries=max(1, int(p.get("max_cache_entries", 20))),
         heartbeat_interval_seconds=max(0, min(86400, int(p.get("heartbeat_interval_seconds", 0) or 0))),
+        extra_headers=_decode_extra_headers(p.get("extra_headers")),
     )
     services: list[McpService] = []
     for s in data.get("mcp_services", []) or []:
@@ -199,6 +211,20 @@ class ConfigStore:
             p.max_cache_entries = max(1, min(500, int(data["max_cache_entries"])))
         if "heartbeat_interval_seconds" in data:
             p.heartbeat_interval_seconds = max(0, min(86400, int(data["heartbeat_interval_seconds"] or 0)))
+        if "extra_headers" in data:
+            h = data["extra_headers"]
+            out: dict[str, str] = {}
+            if isinstance(h, dict):
+                for k, x in h.items():
+                    k = str(k).strip()
+                    if not k:
+                        continue
+                    x = str(x)
+                    cur = next((v for kk, v in p.extra_headers.items()
+                                if kk.lower() == k.lower()), None)
+                    # 值与当前脱敏值一致 → 用户未修改，保留原值
+                    out[k] = cur if (cur is not None and x == mask_key(cur)) else x
+            p.extra_headers = out
         return p
 
     def update_server(self, data: dict[str, Any]) -> None:
