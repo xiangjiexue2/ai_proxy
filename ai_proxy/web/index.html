@@ -123,19 +123,29 @@
       </div>
 
       <div class="card form">
-        <div class="card-head"><h2>监听设置</h2><span class="muted">修改端口将自动重启服务并跳转</span></div>
+        <div class="card-head"><h2>服务监听</h2><span class="muted">控制台端口启动时固定 · 转发端口即时生效</span></div>
         <div class="field grid2">
           <div>
-            <label>监听地址 HOST</label>
-            <input id="f-host" type="text" placeholder="127.0.0.1">
+            <label>控制台端口（启动时确定）</label>
+            <input id="f-console-port" type="text" readonly>
           </div>
           <div>
-            <label>监听端口 PORT</label>
-            <input id="f-port" type="number" min="1" max="65535">
+            <label>转发服务端口（可选）</label>
+            <input id="f-proxy-port" type="number" min="0" max="65535" placeholder="0 = 与控制台共用端口">
           </div>
         </div>
-        <div class="hint">本地软件请求通过此端口进入 ai_proxy，再转发到上游。命令行 --port / --host 启动时优先生效。</div>
-        <div class="actions"><button class="btn" id="save-listen">保存监听设置</button></div>
+        <div class="hint">控制台端口只能通过重启时 --port 修改。大模型转发服务（/v1）为 0 时与控制台共用端口；指定端口后转发服务额外监听该端口，客户端 base_url 指向任一口均可。上游流式（SSE）响应在两个端口都逐行增量透传，不会等上游整包返回。</div>
+        <div class="actions"><button class="btn" id="save-proxy-port">保存转发端口</button></div>
+      </div>
+
+      <div class="card form">
+        <div class="card-head"><h2>运行环境</h2><span class="muted">用于拉起 MCP 服务与自重启进程</span></div>
+        <div class="field">
+          <label>虚拟环境 PYTHON（可选）</label>
+          <input id="f-venv" type="text" placeholder="如 C:/xxx/.venv 或 C:/xxx/.venv/Scripts/python.exe">
+          <div class="hint">可填 venv 目录（自动定位其 python）或 python 完整路径；留空则使用当前运行 ai_proxy 的解释器。MCP file 模式启动与端口变更自重启都用该解释器直接拉起服务。</div>
+        </div>
+        <div class="actions"><button class="btn" id="save-venv">保存运行环境</button></div>
       </div>
 
       <div class="card form">

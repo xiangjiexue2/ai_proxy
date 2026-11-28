@@ -28,6 +28,12 @@ CREATE TABLE IF NOT EXISTS usage_hourly (
     errors INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (day, hour, model)
 );
+CREATE TABLE IF NOT EXISTS mcp_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    service_id TEXT NOT NULL,
+    line TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_log_sid ON mcp_log (service_id, id);
 CREATE TABLE IF NOT EXISTS request_cache (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -208,6 +214,42 @@ class DataStore:
             return self._conn.execute(
                 "SELECT COUNT(*) AS c FROM request_cache"
             ).fetchone()["c"]
+
+    # ---------------- MCP 日志（持久化，与转发服务同库） ----------------
+    def add_mcp_log(self, service_id: str, line: str, max_lines: int) -> None:
+        """追加一行日志，并按服务保留最近 max_lines 行（超量清除）。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO mcp_log (service_id, line) VALUES (?, ?)",
+                (service_id, line),
+            )
+            self._conn.execute(
+                """DELETE FROM mcp_log
+                   WHERE service_id = ? AND id < (
+                       SELECT MIN(id) FROM (
+                           SELECT id FROM mcp_log
+                           WHERE service_id = ?
+                           ORDER BY id DESC LIMIT ?
+                       )
+                   )""",
+                (service_id, service_id, max_lines),
+            )
+            self._conn.commit()
+
+    def mcp_log_tail(self, service_id: str, max_lines: int) -> list[str]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT line FROM mcp_log WHERE service_id = ? ORDER BY id DESC LIMIT ?",
+                (service_id, max_lines),
+            ).fetchall()
+        return [r[0] for r in reversed(rows)]
+
+    def clear_mcp_log(self, service_id: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "DELETE FROM mcp_log WHERE service_id = ?", (service_id,)
+            )
+            self._conn.commit()
 
     # ---------------- 错误 ----------------
     _ERR_WHERE = "WHERE status >= 400 OR (error IS NOT NULL AND error != '')"

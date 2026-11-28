@@ -1,6 +1,6 @@
 # ai_proxy
 
-轻量本地 LLM 代理小软件：单进程、单端口，集 **流式转发、按天用量统计、报文缓存、MCP 服务管理** 于一体，内置 **Web 配置控制台**（Apple / Tesla 官网风格）。
+轻量本地 LLM 代理小软件：单进程，Web 控制台与 LLM 转发服务可同端口或分端口，集 **流式转发、按天用量统计、报文缓存、MCP 服务管理** 于一体，内置 **Web 配置控制台**（深色科技风）。
 
 跨平台：Windows / Linux（x86_64 与 arm64）。纯 Python 实现，无本地编译依赖。
 
@@ -8,41 +8,40 @@
 
 | 功能 | 说明 |
 | --- | --- |
-| 流式转发 | OpenAI 兼容 `/v1/*` 转发，SSE 流式原样透传；可配置 Bearer Key、超时、模型覆盖 |
+| 流式转发 | OpenAI 兼容 `/v1/*` 转发，SSE 流式**逐行增量透传**（上游每产出一行立即下发客户端，不等整包返回）；可配置 Bearer Key、超时、模型覆盖 |
 | Disable 证书 | 一键关闭上游 SSL 证书校验（自签名 / 内网网关场景） |
 | 按天用量 | 按天、按模型记录 prompt / completion tokens 与请求、错误数；优先取上游 `usage` 字段，缺失时本地估算（CJK 感知） |
 | 报文缓存 | 保留最近 N 次请求/响应（上限可配），单报文截断大小可配；Authorization 自动脱敏；用于事后查找报错 |
 | 错误分析 | 汇总 4xx/5xx 与连接异常，按状态码 / 路径统计 |
-| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、日志尾部、随 ai_proxy 自启动 |
-| Web 配置端 | 启动时用 `--port` 指定端口，浏览器访问本机即可；所有配置保存后**即时生效**；14 天用量堆叠图、按模型统计 |
+| MCP 管理 | 直接调用**现有 MCP 的 Python 文件**（自动组装 uvicorn 命令拉起）或任意命令；状态、端口健康检查、随时启停/重启、随 ai_proxy 自启动；日志**持久化**到 SQLite（与转发服务同库），按最近 N 行滚动保留（N 页面可配），重启 ai_proxy 后仍可回看 |
+| Web 配置端 | 启动时用 `--port` 指定控制台端口，浏览器访问本机即可；转发服务可另配监听端口（免重启即时生效）；所有配置保存后**即时生效**；14 天用量堆叠图、按模型统计 |
 | 加密持久化 | 配置经 Fernet 加密（AES-CBC + HMAC）存于 `data/config.enc`，密钥 `data/key.key`（0600）；统计存 SQLite `data/ai_proxy.db`。**全程无明文 txt/json** |
 
 ## 快速开始
 
-要求：Python 3.10+（无需其他系统依赖）。
+要求：Python 3.10+（无需其他系统依赖）。依赖为 `starlette / uvicorn[standard] / httpx2 / cryptography`（另保留 pydantic），最低可用版本组合已在 `requirements.txt` 中实测标注（starlette 1.10 / uvicorn 0.54 / httpx2 2.16 / cryptography 50）。
 
-### Windows
-
-双击 `run.bat`（首次运行自动创建 `.venv` 并安装依赖），或手动执行：
+在软件目录内创建虚拟环境并启动（Windows / Linux 类似）：
 
 ```bat
+:: Windows
 python -m venv .venv
 .venv\Scripts\python -m pip install -r requirements.txt
 .venv\Scripts\python -m ai_proxy --port 8700
 ```
 
-### Linux（x86_64 / arm64）
-
 ```sh
-chmod +x run.sh
-./run.sh --port 8700
+# Linux（x86_64 / arm64）
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python -m ai_proxy --port 8700
 ```
 
 ### 参数
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `--port` | `8700` | 监听端口（Web 控制台与代理共用） |
+| `--port` | `8700` | 控制台监听端口（控制台端口唯一可改处，配置页不可改） |
 | `--host` | `127.0.0.1` | 监听地址（如需局域网/服务器访问用 `0.0.0.0`） |
 | `--data-dir` | `<ai_proxy>/data` | 数据目录（加密配置 + 统计库），可随软件整体搬迁 |
 
@@ -51,6 +50,22 @@ chmod +x run.sh
 1. 浏览器打开 `http://127.0.0.1:8700`
 2. 「代理设置」填写上游 Base URL（如 `https://api.openai.com/v1`）与 Bearer Key，保存（即时生效）
 3. 把客户端（OpenAI SDK / 任意兼容客户端）的 base_url 指向 `http://127.0.0.1:8700/v1` 即可
+
+### 服务监听（双端口）
+
+- **控制台端口**：启动时 `--port` 决定，配置页只读展示；改它只能重启
+- **转发服务端口**：「代理设置 → 服务监听」可配，**即时生效**（不重启、不跳转页面）
+  - `0`（默认）：转发服务 `/v1` 与控制台共用端口
+  - 指定端口（如 `8800`）：转发服务额外监听该端口，客户端 base_url 指向任一口均可
+  - 上游 SSE 流式响应在两个端口都逐行增量透传
+
+### 运行环境（虚拟环境 Python）
+
+「代理设置 → 运行环境」可指定虚拟环境的 Python 地址（venv 目录或 python 完整路径，如 `.venv/Scripts/python.exe` / `.venv/bin/python`）：
+
+- 保存后**下次 MCP 服务启动**（file 模式）用该解释器直接拉起服务（等价于用虚拟环境内 python 启动，不依赖 activate）
+- 留空则沿用当前运行 ai_proxy 的解释器
+- 填错路径（文件/目录不存在）会被拒绝保存
 
 ## MCP 服务（直接调用现有文件）
 
@@ -62,13 +77,15 @@ chmod +x run.sh
 
 （Windows 下不弹控制台窗口。）文件留空时可改用自定义启动命令。「随 ai_proxy 启动」勾选后，下次 ai_proxy 启动自动拉起。
 
+日志按服务持久化在 `data/ai_proxy.db`（`mcp_log` 表），滚动保留最近 N 行（添加/编辑时可配，10–5000，默认 200）；即使 ai_proxy 重启，页面上仍可回看历史日志，删除服务时其日志同步清除。
+
 > 若 MCP 应用由 FastMCP 生成，uvicorn 属性通常填 `mcp.streamable_http_app()`（或 `sse_app()`）的返回变量名；文件里直接 `app = ...` 的填 `app`。
 
 ## 数据与安全
 
 - `data/config.enc` — Fernet 加密配置（含 Bearer Key）
 - `data/key.key` — 解密密钥（0600 权限；丢失则配置无法解密，属正常设计）
-- `data/ai_proxy.db` — SQLite（按天用量、报文缓存）
+- `data/ai_proxy.db` — SQLite（按天/小时用量、报文缓存、MCP 日志）
 - 整个 `data/` 目录可随软件拷贝迁移，磁盘上无明文敏感信息
 - 报文缓存中 Authorization 头已脱敏；请求/响应体按配置的截断大小保留
 
@@ -91,5 +108,5 @@ python -m ai_proxy --port 8700
 - **上游 401**：检查 Bearer Key。控制台只显示脱敏值，修改 Key 时必须输入完整值（只保留脱敏值会拒绝保存）。
 - **自签名证书报错**：关闭「校验 SSL 证书」。
 - **流式中途断了**：到「报文缓存 / 错误分析」查看完整请求/响应与错误信息。
-- **端口被占用**：换 `--port`。
-- **换机器 / 迁移**：把整个 `ai_proxy/` 目录拷走即可（含 `data/`），新机器装好 Python 后重新 `run.bat` / `run.sh`。
+- **端口被占用**：控制台端口被占 → 换 `--port`；转发端口被占 → 改「转发服务端口」（保存时会校验占用并拒绝）。
+- **换机器 / 迁移**：把整个 `ai_proxy/` 目录拷走即可（含 `data/`）；新机器重建虚拟环境 `pip install -r requirements.txt` 后用 venv 内 python 启动（或把该路径填进「运行环境」）。

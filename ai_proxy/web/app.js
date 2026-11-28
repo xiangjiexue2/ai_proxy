@@ -231,8 +231,9 @@ async function loadConfigForm() {
     $("#f-trunc").value = c.proxy.body_truncate_bytes;
     $("#key-hint").textContent = c.proxy.has_api_key
       ? "已配置（加密展示；保持不变则无需重新输入）" : "尚未配置";
-    $("#f-host").value = c.server.listen_host;
-    $("#f-port").value = c.server.listen_port;
+    $("#f-console-port").value = c.server.console_port;
+    $("#f-proxy-port").value = c.server.proxy_listen_port;
+    $("#f-venv").value = c.server.venv_python;
   } catch (e) { toast("加载配置失败: " + e.message, false); }
 }
 
@@ -252,21 +253,21 @@ $("#save-config").addEventListener("click", async () => {
   } catch (e) { toast("保存失败: " + e.message, false); }
 });
 
-$("#save-listen").addEventListener("click", async () => {
-  const host = $("#f-host").value.trim() || "127.0.0.1";
-  const port = parseInt($("#f-port").value, 10);
-  if (!port || port < 1 || port > 65535) { toast("端口无效", false); return; }
-  const curPort = parseInt($("#f-port").dataset.cur, 10);
+$("#save-proxy-port").addEventListener("click", async () => {
+  const pport = parseInt($("#f-proxy-port").value || "0", 10);
+  if (Number.isNaN(pport) || pport < 0 || pport > 65535) { toast("端口无效", false); return; }
   try {
-    const res = await api("/api/config", { method: "POST",
-      body: JSON.stringify({ listen_host: host, listen_port: port }) });
-    if (res.restarting) {
-      toast("监听端口已变更，服务重启中…");
-      const jumpHost = host === "0.0.0.0" ? "127.0.0.1" : host;
-      setTimeout(() => { location.href = location.protocol + "//" + jumpHost + ":" + res.server.listen_port + "/"; }, 1500);
-    } else {
-      toast("已保存");
-    }
+    await api("/api/config", { method: "POST",
+      body: JSON.stringify({ proxy_listen_port: pport }) });
+    toast("已保存，转发端口即时生效");
+  } catch (e) { toast("保存失败: " + e.message, false); }
+});
+
+$("#save-venv").addEventListener("click", async () => {
+  try {
+    await api("/api/config", { method: "POST",
+      body: JSON.stringify({ venv_python: $("#f-venv").value.trim() }) });
+    toast("已保存，下次 MCP 启动时生效");
   } catch (e) { toast("保存失败: " + e.message, false); }
 });
 

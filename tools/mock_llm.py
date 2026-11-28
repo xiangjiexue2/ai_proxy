@@ -8,19 +8,18 @@
     POST /v1/mock_error         固定返回 500，用于测试错误链路
 """
 import argparse
+import asyncio
 import json
 
 import uvicorn
-from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-
-app = FastAPI()
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, StreamingResponse
+from starlette.routing import Route
 
 CONTENT = "这是 mock 上游返回的内容。Hello ai_proxy! 流式转发正常。"
 
 
-@app.post("/v1/chat/completions")
-async def chat(request: Request):
+async def chat(request):
     body = await request.json()
     stream = bool(body.get("stream"))
     model = body.get("model", "mock-model")
@@ -32,6 +31,7 @@ async def chat(request: Request):
         for piece in CONTENT:
             yield sse({**base, "choices": [
                 {"index": 0, "delta": {"content": piece}, "finish_reason": None}]})
+            await asyncio.sleep(0.1)  # 模拟上游逐块输出，便于验证增量透传
         yield sse({**base, "choices": [
             {"index": 0, "delta": {}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 12, "completion_tokens": len(CONTENT),
@@ -40,22 +40,28 @@ async def chat(request: Request):
 
     if stream:
         return StreamingResponse(gen(), media_type="text/event-stream")
-    return {
+    return JSONResponse({
         "id": "mock-1", "object": "chat.completion", "model": model,
         "choices": [{"index": 0,
                      "message": {"role": "assistant", "content": CONTENT},
                      "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 12, "completion_tokens": len(CONTENT),
                   "total_tokens": 12 + len(CONTENT)},
-    }
+    })
 
 
-@app.post("/v1/mock_error")
-async def mock_error():
+async def mock_error(request):
     return JSONResponse(
-        {"error": {"message": "mock upstream failure", "type": "mock", "code": "mock_error"}},
+        {"error": {"message": "mock upstream failure", "type": "mock",
+                   "code": "mock_error"}},
         status_code=500,
     )
+
+
+app = Starlette(routes=[
+    Route("/v1/chat/completions", chat, methods=["POST"]),
+    Route("/v1/mock_error", mock_error, methods=["POST"]),
+])
 
 
 if __name__ == "__main__":

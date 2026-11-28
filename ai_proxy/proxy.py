@@ -13,9 +13,9 @@ import re
 import time
 from datetime import date
 
-import httpx
-from fastapi import Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+import httpx2
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from .config import ConfigStore, mask_key
 from .store import DataStore
@@ -114,15 +114,15 @@ class ProxyHandler:
 
         t0 = time.monotonic()
         today = date.today().isoformat()
-        client = httpx.AsyncClient(
+        client = httpx2.AsyncClient(
             verify=cfg.verify_ssl, timeout=cfg.timeout_seconds, follow_redirects=True
         )
 
         try:
-            upstream_req = httpx.Request(request.method, upstream_url,
+            upstream_req = httpx2.Request(request.method, upstream_url,
                                          headers=headers, content=body)
             resp = await client.send(upstream_req, stream=True)
-        except httpx.TimeoutException:
+        except httpx2.TimeoutException:
             await client.aclose()
             msg = f"upstream timeout after {cfg.timeout_seconds:g}s"
             self._record(request, path, 504, is_stream, model, None, None,
@@ -132,7 +132,7 @@ class ProxyHandler:
                            "code": "timeout"}},
                 status_code=504,
             )
-        except httpx.HTTPError as e:
+        except httpx2.HTTPError as e:
             await client.aclose()
             msg = f"{type(e).__name__}: {e}"
             self._record(request, path, 502, is_stream, model, None, None,
@@ -233,7 +233,7 @@ class ProxyHandler:
         except GeneratorExit:
             error = "client disconnected"
             raise
-        except httpx.HTTPError as e:
+        except httpx2.HTTPError as e:
             error = f"{type(e).__name__}: {e}"
         finally:
             prompt_t: int | None = None

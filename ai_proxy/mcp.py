@@ -6,7 +6,8 @@
    并在文件所在目录启动（可直接调用已有文件）。
 2. command 模式：任意自定义启动命令。
 
-运行时跟踪进程状态、按条数滚动保留输出日志（N 可配置）、按端口做健康检查，
+运行时跟踪进程状态、输出日志持久化到 data/ai_proxy.db（与转发服务同库，
+按条数滚动保留最近 N 行，N 可配置，重启 ai_proxy 后仍可回看）、按端口做健康检查，
 支持随时启动 / 停止 / 重启，多个服务可并发运行。
 """
 from __future__ import annotations
@@ -14,16 +15,20 @@ from __future__ import annotations
 import asyncio
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
 
+from .config import resolve_python
+
 
 class McpManager:
-    def __init__(self, config_store):
+    def __init__(self, config_store, data_store):
         self.cfg = config_store
+        self.db = data_store
         self._procs: dict[str, dict] = {}
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
@@ -45,8 +50,9 @@ class McpManager:
             if not svc.port:
                 return None, "file 模式需要指定端口"
             module = os.path.splitext(os.path.basename(file_path))[0]
+            py = resolve_python(self.cfg.config.venv_python) or sys.executable
             args = [
-                sys.executable, "-m", "uvicorn", f"{module}:{svc.attr}",
+                py, "-m", "uvicorn", f"{module}:{svc.attr}",
                 "--host", "127.0.0.1", "--port", str(svc.port),
             ]
             return args, os.path.dirname(file_path)
@@ -84,6 +90,12 @@ class McpManager:
                 item["log"] = "".join(e["lines"][-s.log_lines:])
                 item["started_at"] = e.get("started_at")
                 item["exit_code"] = e.get("exit_code")
+            else:
+                try:
+                    item["log"] = "".join(
+                        self.db.mcp_log_tail(s.id, s.log_lines))
+                except Exception:
+                    item["log"] = ""
             out.append(item)
         return out
 
@@ -117,6 +129,10 @@ class McpManager:
             return False, f"启动失败: {e}"
         entry = {"proc": proc, "lines": [],
                  "started_at": time.time(), "exit_code": None}
+        try:
+            entry["lines"] = self.db.mcp_log_tail(svc_id, s.log_lines)
+        except Exception:
+            pass
         with self._lock:
             self._procs[svc_id] = entry
         self._schedule_pump(svc_id, proc, entry)
@@ -142,10 +158,15 @@ class McpManager:
                     break
                 svc = self.cfg.get_service(svc_id)
                 max_lines = getattr(svc, "log_lines", 200) if svc else 200
-                entry["lines"].append(line.decode("utf-8", "replace"))
+                text = line.decode("utf-8", "replace")
+                entry["lines"].append(text)
                 overflow = len(entry["lines"]) - max_lines
                 if overflow > 0:
                     del entry["lines"][:overflow]
+                try:
+                    self.db.add_mcp_log(svc_id, text, max_lines)
+                except Exception:
+                    pass
         except Exception:
             pass
         try:
@@ -153,16 +174,35 @@ class McpManager:
         except Exception:
             pass
 
+    @staticmethod
+    def _kill_tree(proc: subprocess.Popen) -> None:
+        """终止子进程及其全部后代。
+
+        Windows 下 venv 的 python 会以「父进程 + 工作子进程」双进程方式运行，
+        仅 terminate 直接子进程会遗留真正的工作进程（端口仍被占用）。
+        """
+        if os.name == "nt":
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True, check=False,
+                creationflags=0x08000000,  # CREATE_NO_WINDOW
+            )
+        else:
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.terminate()
+
     def stop(self, svc_id: str, timeout: float = 5.0) -> tuple[bool, str]:
         e = self._procs.get(svc_id)
         if not e or e["proc"].poll() is not None:
             return False, "服务未在运行"
         proc = e["proc"]
-        proc.terminate()
+        self._kill_tree(proc)
         try:
             proc.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
-            proc.kill()
+            self._kill_tree(proc)
             try:
                 proc.wait(timeout=2)
             except subprocess.TimeoutExpired:

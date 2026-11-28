@@ -1,12 +1,19 @@
-"""FastAPI 应用：Web 控制台 + 配置 API + LLM 代理，共用一个端口。"""
+"""Starlette 应用：Web 控制台 + 配置 API + LLM 代理。
+
+控制台监听端口由启动时命令行 --port 决定（配置页不可更改）；
+转发服务（/v1）可额外监听独立端口（proxy_listen_port），修改即时生效。
+上游流式（SSE）响应在两个端口上都逐行增量透传给客户端。
+
+Starlette 与 FastAPI 的调用约定差异（本文件已按前者适配）：
+- 所有端点均以 endpoint(request) 调用，request 必为第一参数
+- 路径参数不自动注入，从 request.path_params 读取
+- 端点必须返回 Response 对象（dict 需包一层 JSONResponse）
+"""
 from __future__ import annotations
 
 import asyncio
-import http.client
 import json
-import os
-import subprocess
-import sys
+import socket
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -14,13 +21,17 @@ from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
 
-import httpx
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
+import httpx2
+import uvicorn
+from starlette.applications import Starlette
+from starlette.exceptions import HTTPException
+from starlette.requests import Request
+from starlette.responses import FileResponse, JSONResponse
+from starlette.routing import Mount, Route
+from starlette.staticfiles import StaticFiles
 
 from . import __version__
-from .config import ConfigStore, McpService, mask_key
+from .config import ConfigStore, McpService, mask_key, resolve_python
 from .mcp import McpManager
 from .proxy import ProxyHandler
 from .store import DataStore
@@ -28,30 +39,44 @@ from .store import DataStore
 WEB_DIR = Path(__file__).parent / "web"
 
 
-def create_app(data_dir: str | Path) -> FastAPI:
+def _json(obj: Any) -> JSONResponse:
+    return JSONResponse(obj)
+
+
+def _int_param(request: Request, name: str, default: int) -> int:
+    try:
+        return int(request.query_params.get(name, "") or default)
+    except ValueError:
+        raise HTTPException(400, f"参数 {name} 必须是数字")
+
+
+def create_app(data_dir: str | Path) -> Starlette:
     data_dir = Path(data_dir).resolve()
     root = str(Path(__file__).resolve().parent.parent)
     config_store = ConfigStore(data_dir)
     data_store = DataStore(data_dir / "ai_proxy.db")
-    mcp = McpManager(config_store)
+    mcp = McpManager(config_store, data_store)
     proxy = ProxyHandler(config_store, data_store)
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI):
+    async def lifespan(_):
         mcp.bind_loop(asyncio.get_running_loop(), root)
         mcp.auto_start()
+        await _sync_proxy_server()
         try:
             yield
         finally:
+            await _stop_proxy_server()
             mcp.stop_all()
             data_store.close()
 
-    app = FastAPI(title="ai_proxy", version=__version__, lifespan=lifespan)
+    async def _http_exception_handler(request: Request, exc: HTTPException):
+        """与 FastAPI 一致的 JSON 错误格式：{"detail": "..."}"""
+        return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
 
     # ---------------- 健康检查 ----------------
-    @app.get("/api/health")
-    def health():
-        return {"ok": True, "version": __version__, "time": time.time()}
+    def health(request: Request):
+        return _json({"ok": True, "version": __version__, "time": time.time()})
 
     # ---------------- 配置 ----------------
     def _config_view() -> dict[str, Any]:
@@ -71,58 +96,75 @@ def create_app(data_dir: str | Path) -> FastAPI:
             "server": {
                 "version": __version__,
                 "data_dir": str(data_dir),
-                "listen_host": c.listen_host or "127.0.0.1",
-                "listen_port": c.listen_port or 8700,
+                "console_host": getattr(app.state, "console_host", "127.0.0.1"),
+                "console_port": getattr(app.state, "console_port", 8700),
+                "proxy_listen_port": c.proxy_listen_port,
+                "venv_python": c.venv_python,
             },
         }
 
-    @app.get("/api/config")
-    def get_config():
-        return _config_view()
+    def get_config(request: Request):
+        return _json(_config_view())
 
-    async def _schedule_restart(request: Request, new_port: int) -> None:
-        """派生新进程（按新端口启动），确认就绪后优雅退出当前进程。"""
-        server = getattr(request.app.state, "server", None)
-        if server is None:
-            raise HTTPException(409, "当前运行方式不支持热重启，请手动重启")
-        cmd = [sys.executable, "-m", "ai_proxy", "--data-dir", str(data_dir)]
-        kwargs: dict = dict(
-            cwd=root, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    # ---------------- 转发服务独立监听 ----------------
+    proxy_srv: dict[str, Any] = {"server": None, "task": None, "port": None}
+
+    def _build_proxy_app() -> Starlette:
+        """仅含转发路由的 app（转发服务独立端口用）。"""
+        return Starlette(
+            routes=[
+                Route("/v1/{path:path}", llm_proxy,
+                      methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
+                Route("/v1", llm_proxy_root, methods=["GET", "POST"]),
+            ],
+            exception_handlers={HTTPException: _http_exception_handler},
         )
-        if os.name == "nt":
-            kwargs["creationflags"] = (
-                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-                | getattr(subprocess, "DETACHED_PROCESS", 0)
-            )
-        else:
-            kwargs["start_new_session"] = True
-        proc = subprocess.Popen(cmd, **kwargs)
 
-        def _check() -> bool:
+    @staticmethod
+    def _port_free(port: int) -> bool:
+        try:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", port))
+                return True
+        except OSError:
+            return False
+
+    async def _stop_proxy_server() -> None:
+        s = proxy_srv
+        srv, task = s["server"], s["task"]
+        s["server"], s["task"], s["port"] = None, None, None
+        if srv is None:
+            return
+        srv.should_exit = True
+        if task is not None:
             try:
-                c = http.client.HTTPConnection("127.0.0.1", new_port, timeout=1)
-                c.request("GET", "/api/health")
-                r = c.getresponse()
-                r.read()
-                ok = r.status == 200
-                c.close()
-                return ok
-            except OSError:
-                return False
+                await asyncio.wait_for(task, timeout=5)
+            except Exception:
+                pass
 
-        loop = asyncio.get_running_loop()
-        for _ in range(50):  # 最多等待约 10 秒
-            if proc.poll() is not None:
-                raise HTTPException(500, "新进程已退出，重启失败（当前服务不受影响）")
-            if await loop.run_in_executor(None, _check):
-                server.should_exit = True
+    async def _start_proxy_server(port: int) -> None:
+        host = getattr(app.state, "console_host", "127.0.0.1")
+        srv = uvicorn.Server(uvicorn.Config(_build_proxy_app(), host=host,
+                                            port=port, log_level="warning"))
+        proxy_srv.update(server=srv, port=port)
+        task = asyncio.create_task(srv.serve())
+        proxy_srv["task"] = task
+        for _ in range(50):  # 等待绑定成功
+            if srv.started:
                 return
-            await asyncio.sleep(0.2)
-        proc.kill()
-        raise HTTPException(500, "新进程未在限定时间内就绪，重启失败（当前服务不受影响）")
+            if task.done():
+                raise HTTPException(400, f"转发服务端口 {port} 启动失败（端口可能被占用）")
+            await asyncio.sleep(0.1)
+        raise HTTPException(400, f"转发服务端口 {port} 未能在限定时间内启动")
 
-    @app.post("/api/config")
+    async def _sync_proxy_server() -> None:
+        want = config_store.config.proxy_listen_port
+        if want == proxy_srv["port"]:
+            return
+        await _stop_proxy_server()
+        if want:
+            await _start_proxy_server(want)
+
     async def post_config(request: Request):
         try:
             data = await request.json()
@@ -143,37 +185,33 @@ def create_app(data_dir: str | Path) -> FastAPI:
                     raise HTTPException(400, "不能保存脱敏 Key，请输入完整 Key")
         config_store.update_proxy(proxy_data)
 
-        restarting = False
-        if "listen_host" in data or "listen_port" in data:
-            c = config_store.config
-            cur_host = c.listen_host or "127.0.0.1"
-            cur_port = c.listen_port or 8700
-            new_host = str(data.get("listen_host", cur_host)).strip() or cur_host
+        if "venv_python" in data:
+            v = str(data.get("venv_python") or "").strip()
+            if v and resolve_python(v) is None:
+                raise HTTPException(400, "虚拟环境 Python 地址无效（文件/目录不存在）")
+            config_store.update_server({"venv_python": v})
+
+        if "proxy_listen_port" in data:
             try:
-                new_port = int(data.get("listen_port", cur_port))
+                pport = int(data["proxy_listen_port"])
             except (TypeError, ValueError):
-                raise HTTPException(400, "端口必须是数字")
-            if not (1 <= new_port <= 65535):
-                raise HTTPException(400, "端口超出范围")
-            if (new_host, new_port) != (cur_host, cur_port):
-                config_store.update_server({"listen_host": new_host, "listen_port": new_port})
+                raise HTTPException(400, "转发服务端口必须是数字")
+            if not (0 <= pport <= 65535):
+                raise HTTPException(400, "端口超出范围（0 = 与控制台共用端口）")
+            if pport != config_store.config.proxy_listen_port:
+                if pport and not _port_free(pport):
+                    raise HTTPException(400, f"端口 {pport} 已被占用")
+                config_store.config.proxy_listen_port = pport
                 config_store.save()
-                data_store.prune_cache(config_store.config.proxy.max_cache_entries)
-                await _schedule_restart(request, new_port)
-                restarting = True
-                out = _config_view()
-                out["restarting"] = True
-                return out
+                await _sync_proxy_server()
+
         config_store.save()
         data_store.prune_cache(config_store.config.proxy.max_cache_entries)
-        out = _config_view()
-        out["restarting"] = restarting
-        return out
+        return _json(_config_view())
 
     # ---------------- 用量统计 ----------------
-    @app.get("/api/usage")
-    def get_usage(days: int = 14):
-        days = max(1, min(int(days), 365))
+    def get_usage(request: Request):
+        days = max(1, min(_int_param(request, "days", 14), 365))
         rows = data_store.usage_rows(days)
         by_day: dict[str, dict[str, Any]] = {}
         by_model: dict[str, dict[str, Any]] = {}
@@ -212,59 +250,54 @@ def create_app(data_dir: str | Path) -> FastAPI:
         alltime = data_store.usage_sum(None)
         for agg in (month, alltime):
             agg["total_tokens"] = agg["prompt_tokens"] + agg["completion_tokens"]
-        return {
+        return _json({
             "days": days_list,
             "totals": totals,
             "month": month,
             "all": alltime,
             "by_model": sorted(by_model.values(),
                                key=lambda x: x["requests"], reverse=True),
-        }
+        })
 
-    @app.get("/api/usage/hour")
-    def usage_hour(day: str):
+    def usage_hour(request: Request):
+        day = request.query_params.get("day", "")
         try:
             date.fromisoformat(day)
         except ValueError:
             raise HTTPException(400, "日期格式无效（需要 YYYY-MM-DD）")
-        return {"date": day, "hours": data_store.hour_usage(day)}
+        return _json({"date": day, "hours": data_store.hour_usage(day)})
 
-    @app.post("/api/usage/reset")
-    def usage_reset():
+    def usage_reset(request: Request):
         data_store.clear_usage()
-        return {"ok": True}
+        return _json({"ok": True})
 
     # ---------------- 报文缓存 ----------------
-    @app.get("/api/cache")
-    def list_cache(limit: int = 100):
-        return {"items": data_store.list_cache(limit),
-                "count": data_store.cache_count()}
+    def list_cache(request: Request):
+        limit = _int_param(request, "limit", 100)
+        return _json({"items": data_store.list_cache(limit),
+                      "count": data_store.cache_count()})
 
-    @app.get("/api/cache/{cid}")
-    def cache_detail(cid: int):
-        row = data_store.get_cache(cid)
+    def cache_detail(request: Request):
+        row = data_store.get_cache(int(request.path_params["cid"]))
         if not row:
             raise HTTPException(404, "缓存条目不存在")
-        return row
+        return _json(row)
 
-    @app.delete("/api/cache/{cid}")
-    def cache_delete(cid: int):
-        data_store.delete_cache(cid)
-        return {"ok": True}
+    def cache_delete(request: Request):
+        data_store.delete_cache(int(request.path_params["cid"]))
+        return _json({"ok": True})
 
-    @app.post("/api/cache/clear")
-    def cache_clear():
+    def cache_clear(request: Request):
         data_store.clear_cache()
-        return {"ok": True}
+        return _json({"ok": True})
 
     # ---------------- 错误分析 ----------------
-    @app.get("/api/errors")
-    def errors(limit: int = 100):
-        return {"items": data_store.errors(limit),
-                "stats": data_store.error_stats()}
+    def errors(request: Request):
+        limit = _int_param(request, "limit", 100)
+        return _json({"items": data_store.errors(limit),
+                      "stats": data_store.error_stats()})
 
     # ---------------- 配置验证 / 手动请求测试 ----------------
-    @app.post("/api/probe")
     async def probe(request: Request):
         try:
             data = await request.json()
@@ -295,11 +328,11 @@ def create_app(data_dir: str | Path) -> FastAPI:
             isinstance(body, dict) and bool(body.get("stream"))
         )
         t0 = time.monotonic()
-        client = httpx.AsyncClient(
+        client = httpx2.AsyncClient(
             verify=cfg.verify_ssl, timeout=cfg.timeout_seconds, follow_redirects=False
         )
         try:
-            req = httpx.Request("POST", url, headers=headers, content=payload)
+            req = httpx2.Request("POST", url, headers=headers, content=payload)
             resp = await client.send(req, stream=True)
             if stream:
                 lines: list[str] = []
@@ -311,7 +344,7 @@ def create_app(data_dir: str | Path) -> FastAPI:
                     if len(lines) >= 300:
                         break
                 await resp.aclose()
-                return {
+                return _json({
                     "ok": resp.status_code < 400,
                     "status": resp.status_code,
                     "latency_ms": int((time.monotonic() - t0) * 1000),
@@ -319,34 +352,33 @@ def create_app(data_dir: str | Path) -> FastAPI:
                     "lines": n,
                     "content_type": resp.headers.get("content-type", ""),
                     "body": "\n".join(lines)[:65536],
-                }
+                })
             raw = await resp.aread()
             await resp.aclose()
             try:
                 text = raw.decode("utf-8")
             except UnicodeDecodeError:
                 text = "<binary> " + raw.hex()
-            return {
+            return _json({
                 "ok": resp.status_code < 400,
                 "status": resp.status_code,
                 "latency_ms": int((time.monotonic() - t0) * 1000),
                 "stream": False,
                 "content_type": resp.headers.get("content-type", ""),
                 "body": text[:65536],
-            }
-        except httpx.TimeoutException:
-            return {"ok": False, "error": f"上游超时（{cfg.timeout_seconds:g}s）"}
-        except httpx.HTTPError as e:
-            return {"ok": False, "error": f"{type(e).__name__}: {e}"}
+            })
+        except httpx2.TimeoutException:
+            return _json({"ok": False,
+                          "error": f"上游超时（{cfg.timeout_seconds:g}s）"})
+        except httpx2.HTTPError as e:
+            return _json({"ok": False, "error": f"{type(e).__name__}: {e}"})
         finally:
             await client.aclose()
 
     # ---------------- MCP 服务 ----------------
-    @app.get("/api/mcp")
-    def mcp_list():
-        return {"items": mcp.list_services()}
+    def mcp_list(request: Request):
+        return _json({"items": mcp.list_services()})
 
-    @app.post("/api/mcp")
     async def mcp_create(request: Request):
         try:
             data = await request.json()
@@ -371,10 +403,10 @@ def create_app(data_dir: str | Path) -> FastAPI:
         config_store.save()
         if svc.enabled:
             mcp.start(svc.id)
-        return {"ok": True, "id": svc.id}
+        return _json({"ok": True, "id": svc.id})
 
-    @app.put("/api/mcp/{svc_id}")
-    async def mcp_update(svc_id: str, request: Request):
+    async def mcp_update(request: Request):
+        svc_id = request.path_params["svc_id"]
         svc = config_store.get_service(svc_id)
         if not svc:
             raise HTTPException(404, "服务不存在")
@@ -405,10 +437,10 @@ def create_app(data_dir: str | Path) -> FastAPI:
         if svc.file and not svc.port:
             raise HTTPException(400, "file 模式需要指定端口")
         config_store.save()
-        return {"ok": True}
+        return _json({"ok": True})
 
-    @app.delete("/api/mcp/{svc_id}")
-    def mcp_delete(svc_id: str):
+    def mcp_delete(request: Request):
+        svc_id = request.path_params["svc_id"]
         svc = config_store.get_service(svc_id)
         if not svc:
             raise HTTPException(404, "服务不存在")
@@ -416,45 +448,68 @@ def create_app(data_dir: str | Path) -> FastAPI:
         config_store.config.mcp_services = [
             s for s in config_store.config.mcp_services if s.id != svc_id
         ]
+        data_store.clear_mcp_log(svc_id)
         config_store.save()
-        return {"ok": True}
+        return _json({"ok": True})
 
-    @app.post("/api/mcp/{svc_id}/start")
-    def mcp_start(svc_id: str):
-        ok, msg = mcp.start(svc_id)
+    def mcp_start(request: Request):
+        ok, msg = mcp.start(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
-        return {"ok": True}
+        return _json({"ok": True})
 
-    @app.post("/api/mcp/{svc_id}/stop")
-    def mcp_stop(svc_id: str):
-        ok, msg = mcp.stop(svc_id)
+    def mcp_stop(request: Request):
+        ok, msg = mcp.stop(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
-        return {"ok": True}
+        return _json({"ok": True})
 
-    @app.post("/api/mcp/{svc_id}/restart")
-    def mcp_restart(svc_id: str):
-        ok, msg = mcp.restart(svc_id)
+    def mcp_restart(request: Request):
+        ok, msg = mcp.restart(request.path_params["svc_id"])
         if not ok:
             raise HTTPException(400, msg)
-        return {"ok": True}
+        return _json({"ok": True})
 
     # ---------------- LLM 代理 ----------------
-    @app.api_route("/v1/{path:path}",
-                   methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
-    async def llm_proxy(request: Request, path: str):
-        return await proxy.handle(request, path)
+    async def llm_proxy(request: Request):
+        return await proxy.handle(request, request.path_params.get("path", ""))
 
-    @app.api_route("/v1", methods=["GET", "POST"])
     async def llm_proxy_root(request: Request):
         return await proxy.handle(request, "")
 
     # ---------------- Web 控制台 ----------------
-    @app.get("/", include_in_schema=False)
-    def index():
+    def index(request: Request):
         return FileResponse(str(WEB_DIR / "index.html"))
 
-    app.mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static")
+    app = Starlette(
+        routes=[
+            Route("/api/health", health, methods=["GET"]),
+            Route("/api/config", get_config, methods=["GET"]),
+            Route("/api/config", post_config, methods=["POST"]),
+            Route("/api/usage", get_usage, methods=["GET"]),
+            Route("/api/usage/hour", usage_hour, methods=["GET"]),
+            Route("/api/usage/reset", usage_reset, methods=["POST"]),
+            Route("/api/cache", list_cache, methods=["GET"]),
+            Route("/api/cache/clear", cache_clear, methods=["POST"]),
+            Route("/api/cache/{cid}", cache_detail, methods=["GET"]),
+            Route("/api/cache/{cid}", cache_delete, methods=["DELETE"]),
+            Route("/api/errors", errors, methods=["GET"]),
+            Route("/api/probe", probe, methods=["POST"]),
+            Route("/api/mcp", mcp_list, methods=["GET"]),
+            Route("/api/mcp", mcp_create, methods=["POST"]),
+            Route("/api/mcp/{svc_id}", mcp_update, methods=["PUT"]),
+            Route("/api/mcp/{svc_id}", mcp_delete, methods=["DELETE"]),
+            Route("/api/mcp/{svc_id}/start", mcp_start, methods=["POST"]),
+            Route("/api/mcp/{svc_id}/stop", mcp_stop, methods=["POST"]),
+            Route("/api/mcp/{svc_id}/restart", mcp_restart, methods=["POST"]),
+            Route("/v1/{path:path}", llm_proxy,
+                  methods=["GET", "POST", "PUT", "DELETE", "PATCH"]),
+            Route("/v1", llm_proxy_root, methods=["GET", "POST"]),
+            Route("/", index, methods=["GET"]),
+            Mount("/static", StaticFiles(directory=str(WEB_DIR)), name="static"),
+        ],
+        lifespan=lifespan,
+        exception_handlers={HTTPException: _http_exception_handler},
+    )
 
     return app

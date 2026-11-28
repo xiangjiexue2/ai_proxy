@@ -47,8 +47,8 @@ class McpService:
 @dataclass
 class AppConfig:
     proxy: ProxyConfig = field(default_factory=ProxyConfig)
-    listen_host: str = ""            # 空 = 127.0.0.1
-    listen_port: int = 0             # 0 = 8700
+    proxy_listen_port: int = 0       # 0 = 转发服务与控制台共用端口；非 0 = 转发服务额外监听该端口
+    venv_python: str = ""            # 虚拟环境 python（目录或可执行文件路径），空 = 当前解释器
     mcp_services: list[McpService] = field(default_factory=list)
 
 
@@ -84,10 +84,29 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
         )
     return AppConfig(
         proxy=proxy,
-        listen_host=str(data.get("listen_host", "")),
-        listen_port=int(data.get("listen_port", 0) or 0),
+        proxy_listen_port=max(0, min(65535, int(data.get("proxy_listen_port", 0) or 0))),
+        venv_python=str(data.get("venv_python", "")),
         mcp_services=services,
     )
+
+
+def resolve_python(venv_python: str) -> str | None:
+    """把配置值解析成 python 可执行文件路径。
+
+    接受 venv 目录（自动补 Scripts/python.exe 或 bin/python）或
+    python 可执行文件完整路径。空 = 未配置；无效 = 返回 None。
+    """
+    v = (venv_python or "").strip()
+    if not v:
+        return None
+    p = Path(os.path.expanduser(v))
+    if p.is_dir():
+        for cand in (p / "Scripts" / "python.exe",
+                     p / "bin" / "python", p / "bin" / "python3"):
+            if cand.is_file():
+                return str(cand)
+        return None
+    return str(p) if p.is_file() else None
 
 
 def mask_key(key: str) -> str:
@@ -178,17 +197,16 @@ class ConfigStore:
         return p
 
     def update_server(self, data: dict[str, Any]) -> None:
-        """更新监听地址/端口（变更后由调用方触发重启）。"""
+        """更新服务器设置（转发服务端口 / 虚拟环境 python，均即时生效）。"""
         c = self.config
-        if "listen_host" in data:
-            c.listen_host = str(data["listen_host"]).strip()
-        if "listen_port" in data:
+        if "proxy_listen_port" in data:
             try:
-                port = int(data["listen_port"])
+                port = int(data["proxy_listen_port"])
             except (TypeError, ValueError):
                 return
-            if 1 <= port <= 65535:
-                c.listen_port = port
+            c.proxy_listen_port = max(0, min(65535, port))
+        if "venv_python" in data:
+            c.venv_python = str(data["venv_python"]).strip()
 
     def get_service(self, svc_id: str) -> McpService | None:
         for s in self.config.mcp_services:

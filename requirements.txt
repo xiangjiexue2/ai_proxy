@@ -1,4 +1,16 @@
-fastapi>=0.110
-uvicorn[standard]>=0.29
-httpx>=0.27
-cryptography>=42
+# ai_proxy 依赖
+# 以下版本组合已实测可运行全部功能（Windows + Linux，Python >= 3.10）
+# 实测组合: starlette 1.10.0 / uvicorn 0.54.0 / httpx2 2.16.0 / cryptography 50.0.0
+#
+# 各包版本下限依据:
+#   starlette    >=1.10  ASGI Web 框架（路由 / 静态文件 / SSE 流式响应 / lifespan）
+#   uvicorn      >=0.54  ASGI 服务器；[standard] 在 Windows 下自动跳过 uvloop
+#   httpx2       >=2.16  异步 HTTP 客户端（SSE 流式 / 证书开关），Pydantic 官方维护的 httpx 后续版本
+#   cryptography >=50    Fernet 配置加密
+#   pydantic     >=2     保留为声明依赖
+
+starlette>=1.10
+uvicorn[standard]>=0.54
+httpx2>=2.16
+cryptography>=50
+pydantic>=2

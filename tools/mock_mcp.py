@@ -1,4 +1,4 @@
-"""最小 FastAPI 服务，可当作 ai_proxy 管理的「MCP 服务」做测试。
+"""最小 Starlette 服务，可当作 ai_proxy 管理的「MCP 服务」做测试。
 
 两种用法:
     1. 手动 uvicorn:   python -m uvicorn tools.mock_mcp:app --port 8765
@@ -8,19 +8,23 @@ import argparse
 import time
 
 import uvicorn
-from fastapi import FastAPI
-
-app = FastAPI(title="mock-mcp")
-
-
-@app.get("/")
-def root():
-    return {"service": "mock-mcp", "ok": True, "time": time.time()}
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse
+from starlette.routing import Route
 
 
-@app.get("/mcp")
-def mcp():
-    return {"endpoints": ["/mcp/sse", "/mcp/messages"]}
+def root(request):
+    return JSONResponse({"service": "mock-mcp", "ok": True, "time": time.time()})
+
+
+def mcp(request):
+    return JSONResponse({"endpoints": ["/mcp/sse", "/mcp/messages"]})
+
+
+app = Starlette(routes=[
+    Route("/", root, methods=["GET"]),
+    Route("/mcp", mcp, methods=["GET"]),
+])
 
 
 if __name__ == "__main__":
