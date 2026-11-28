@@ -75,9 +75,27 @@ function refreshPage(page) {
 }
 
 /* ---- 模型可用性心跳 ---- */
+/* 侧边栏 LLM 心跳指示（全页面可见） */
+async function loadHeartbeatLine() {
+  const el = $("#llm-line");
+  if (!el) return;
+  try {
+    const h = await api("/api/heartbeat");
+    let cls = "", text = "HEARTBEAT OFF";
+    if (h.interval > 0) {
+      if (h.status === "ok") text = "LLM ONLINE";
+      else if (h.status === "error") { cls = "red"; text = "LLM OFFLINE"; }
+      else { cls = "amber"; text = "LLM CHECKING"; }
+    }
+    el.className = "sys-line" + (cls ? " " + cls : "");
+    el.innerHTML = `<span class="pulse ${cls}"></span>${text}`;
+  } catch (e) { /* 后端不可达时保留上次状态 */ }
+}
+
 async function loadHeartbeat() {
   try {
     const h = await api("/api/heartbeat");
+    loadHeartbeatLine();
     const st = h.status;
     let cls = "gray", txt = "探测关闭";
     if (st === "checking") { cls = "amber"; txt = "探测中…"; }
@@ -780,6 +798,7 @@ async function loadServerInfo() {
     setText("#server-info", "v" + c.server.version + " · " + dir.slice(-2).join("/"));
   } catch (e) { /* ignore */ }
   refreshSysLine();
+  loadHeartbeatLine();
 }
 
 setInterval(() => {
@@ -791,10 +810,11 @@ setInterval(() => {
   if (currentPage !== "mcp") refreshSysLine();
 }, 30000);
 
-/* 心跳状态在概览页每 5 秒刷新一次 */
+/* 心跳状态每 5 秒刷新：侧边栏指示全页面可见，概览页卡片随之更新 */
 setInterval(() => {
-  if (document.hidden || currentPage !== "overview") return;
-  loadHeartbeat();
+  if (document.hidden) return;
+  loadHeartbeatLine();
+  if (currentPage === "overview") loadHeartbeat();
 }, 5000);
 
 loadServerInfo();
