@@ -248,7 +248,7 @@ function drawChart(canvas, data, mode, activeDay) {
       ctx.textAlign = "center";
       ctx.fillText(labels[i], x + bw / 2, H - 10);
     }
-    geom.push({ x0: padL + slot * i, x1: padL + slot * (i + 1), day: isDay ? d.day : null });
+    geom.push({ x0: padL + slot * i, x1: padL + slot * (i + 1), day: isDay ? d.day : null, data: d });
   });
   return geom;
 }
@@ -256,6 +256,7 @@ function drawChart(canvas, data, mode, activeDay) {
 /* ---- 小时下钻（与按天视图共用同一卡片，canvas 切换）---- */
 let drillDate = null;
 let dailyGeom = [];
+let hourGeom = [];
 
 function setUsageView(mode, day, sub) {
   const daily = mode === "daily";
@@ -277,7 +278,7 @@ async function renderHourView(day) {
   const tot = h.reduce((s, x) => s + x.prompt_tokens + x.completion_tokens, 0);
   const reqs = h.reduce((s, x) => s + x.requests, 0);
   setUsageView("hour", day, "总 " + fmtNum(tot) + " tokens / " + reqs + " 请求");
-  drawChart($("#hour-chart"), h, "hour");
+  hourGeom = drawChart($("#hour-chart"), h, "hour");
 }
 
 async function openHour(day) {
@@ -300,6 +301,36 @@ $("#usage-chart").addEventListener("click", ev => {
   else openHour(hit.day);
 });
 $("#hour-close").addEventListener("click", closeHour);
+
+/* ---- 图表柱条悬停：展示该柱条实际数值 ---- */
+const chartTip = $("#chart-tip");
+function bindChartTip(canvas, getGeom, isDay) {
+  canvas.addEventListener("mousemove", ev => {
+    const r = canvas.getBoundingClientRect();
+    const x = ev.clientX - r.left;
+    const b = getGeom().find(g => x >= g.x0 && x < g.x1 && g.data);
+    if (!b) { chartTip.classList.add("hidden"); return; }
+    const d = b.data;
+    const label = isDay ? d.day : String(d.hour).padStart(2, "0") + ":00";
+    chartTip.innerHTML =
+      '<div class="tip-title">' + esc(label) + '</div>' +
+      '<div><i class="lg lg-prompt"></i>Prompt <b>' + fmtNum(d.prompt_tokens) + '</b></div>' +
+      '<div><i class="lg lg-comp"></i>Completion <b>' + fmtNum(d.completion_tokens) + '</b></div>' +
+      '<div class="tip-total">合计 <b>' + fmtNum(d.total_tokens) + '</b> tokens  ' +
+      fmtNum(d.requests) + ' 请求' +
+      (d.errors ? '  <span class="tip-err">' + fmtNum(d.errors) + ' 错误</span>' : "") + '</div>';
+    chartTip.classList.remove("hidden");
+    const tw = chartTip.offsetWidth, th = chartTip.offsetHeight;
+    const px = Math.max(8, Math.min(ev.clientX - tw / 2, window.innerWidth - tw - 8));
+    let py = ev.clientY - th - 14;
+    if (py < 8) py = ev.clientY + 18;
+    chartTip.style.left = px + "px";
+    chartTip.style.top = py + "px";
+  });
+  canvas.addEventListener("mouseleave", () => chartTip.classList.add("hidden"));
+}
+bindChartTip($("#usage-chart"), () => dailyGeom, true);
+bindChartTip($("#hour-chart"), () => hourGeom, false);
 
 $("#usage-reset").addEventListener("click", async () => {
   if (!confirm("重置全部用量统计（今日 / 本月 / 历史 / 小时明细）？此操作不可恢复。")) return;
@@ -585,6 +616,7 @@ $("#mcp-add").addEventListener("click", async () => {
 /* ================= MCP 报文缓存 ================= */
 
 let mcpCacheItems = [];
+let mcpCacheOpenId = null;  // 当前展开的明细行 ID（跨自动刷新保留）
 
 async function loadMcpCache() {
   try {
@@ -602,9 +634,11 @@ function renderMcpCacheList() {
   tb.innerHTML = "";
   $$(".mcp-cache-detail-row").forEach(r => r.remove());
   if (!mcpCacheItems.length) {
+    mcpCacheOpenId = null;
     tb.innerHTML = '<tr><td colspan="7"><span class="muted">暂无缓存报文 —— 为 MCP 服务配置「代理端口」，客户端经该端口访问即可捕获</span></td></tr>';
     return;
   }
+  let reopened = false;
   for (const it of mcpCacheItems) {
     const tr = document.createElement("tr");
     tr.className = "clickable";
@@ -622,13 +656,19 @@ function renderMcpCacheList() {
       `<td>${it.error ? `<span class="err-preview" title="${esc(it.error)}">${esc(it.error)}</span>` : ""}</td>`;
     tr.addEventListener("click", () => toggleMcpCacheDetail(tr, it.id));
     tb.appendChild(tr);
+    if (!reopened && it.id === mcpCacheOpenId) {
+      reopened = true;
+      toggleMcpCacheDetail(tr, it.id);  // 保留展开状态：刷新后自动重新展开原行
+    }
   }
+  if (!reopened) mcpCacheOpenId = null;
 }
 
 async function toggleMcpCacheDetail(tr, id) {
   const prev = $("#mcp-cache-detail-" + id);
-  if (prev) { prev.remove(); return; }
+  if (prev) { prev.remove(); mcpCacheOpenId = null; return; }
   $$(".mcp-cache-detail-row").forEach(r => r.remove());
+  mcpCacheOpenId = id;
   const row = document.createElement("tr");
   row.className = "mcp-cache-detail-row cache-detail-row";
   row.innerHTML = '<td colspan="7"><div class="cache-detail" id="mcp-cache-detail-' + id +
@@ -672,6 +712,7 @@ $("#mcp-cache-clear").addEventListener("click", async () => {
 
 let cacheItems = [];
 let cacheErrOnly = false;
+let cacheOpenId = null;  // 当前展开的明细行 ID（跨自动刷新保留）
 
 async function loadCache() {
   try {
@@ -704,6 +745,7 @@ function renderCacheList() {
   const items = cacheErrOnly
     ? cacheItems.filter(it => (it.status != null && it.status >= 400) || it.error)
     : cacheItems;
+  let reopened = false;
   for (const it of items) {
     const tr = document.createElement("tr");
     tr.className = "clickable";
@@ -723,7 +765,12 @@ function renderCacheList() {
       `<td>${it.error ? '<span class="warn">⚠ 出错</span>' : ""}</td>`;
     tr.onclick = () => toggleCacheDetail(tr, it.id);
     tb.appendChild(tr);
+    if (!reopened && it.id === cacheOpenId) {
+      reopened = true;
+      toggleCacheDetail(tr, it.id);  // 保留展开状态：刷新后自动重新展开原行
+    }
   }
+  if (!reopened) cacheOpenId = null;
   if (!items.length) {
     tb.innerHTML = '<tr><td colspan="8" class="muted center">' +
       (cacheErrOnly ? "没有错误记录" : "暂无缓存记录") + "</td></tr>";
@@ -747,8 +794,9 @@ $("#cache-clear").addEventListener("click", async () => {
 
 async function toggleCacheDetail(tr, id) {
   const prev = $("#cache-detail-" + id);
-  if (prev) { prev.remove(); return; }
+  if (prev) { prev.remove(); cacheOpenId = null; return; }
   $$(".cache-detail-row").forEach(r => r.remove());
+  cacheOpenId = id;
   const row = document.createElement("tr");
   row.className = "cache-detail-row";
   row.innerHTML = '<td colspan="8"><div class="cache-detail" id="cache-detail-' + id +

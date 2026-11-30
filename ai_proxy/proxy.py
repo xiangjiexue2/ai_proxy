@@ -232,6 +232,7 @@ class ProxyHandler:
         other = 0
         usage: dict | None = None
         error: str | None = None
+        done = False  # 是否已收到 data: [DONE]（流已完整交付的标记）
         out_parts: list[bytes] = []
         try:
             async for line in resp.aiter_lines():
@@ -239,7 +240,9 @@ class ProxyHandler:
                 out_parts.append(raw)
                 if line.startswith("data:"):
                     data = line[5:].strip()
-                    if data and data != "[DONE]":
+                    if data == "[DONE]":
+                        done = True
+                    elif data:
                         try:
                             chunk = json.loads(data)
                         except ValueError:
@@ -258,10 +261,11 @@ class ProxyHandler:
                                     other += b
                 yield raw
         except asyncio.CancelledError:
-            error = "client disconnected"
+            # 已收到 [DONE] 说明内容已完整交付，客户端随后挂断属正常结束，不计错误
+            error = None if done else "client disconnected"
             raise
         except GeneratorExit:
-            error = "client disconnected"
+            error = None if done else "client disconnected"
             raise
         except httpx2.HTTPError as e:
             error = f"{type(e).__name__}: {e}"
