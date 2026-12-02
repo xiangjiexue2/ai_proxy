@@ -59,22 +59,74 @@ function shortNum(v) {
 
 /* ================= 页面切换 ================= */
 
-$$("nav a[data-page]").forEach(a => {
-  a.addEventListener("click", () => {
-    $$("nav a[data-page]").forEach(x => x.classList.remove("active"));
-    a.classList.add("active");
-    $$(".page").forEach(p => p.classList.add("hidden"));
-    currentPage = a.dataset.page;
-    $("#page-" + currentPage).classList.remove("hidden");
-    refreshPage(currentPage);
+const navLinks = $$("nav a[data-page]");
+const navIndicator = $("#nav-indicator");
+
+/* 指示器目标：当前激活的页项；若其分组已折叠，则停靠到分组头（保持选中可见） */
+function indicatorTarget() {
+  const active = $("nav a[data-page].active");
+  if (!active) return null;
+  const sub = active.closest(".nav-sub");
+  const group = sub && sub.previousElementSibling;
+  return group && !group.classList.contains("open") ? group : active;
+}
+
+/* 移动指示器：transform 定位 + 尺寸对齐目标项（绝对定位，不引起回流） */
+function moveIndicator(el, animate = true) {
+  if (!el) { navIndicator.style.opacity = "0"; return; }
+  if (!animate) navIndicator.classList.add("no-anim");
+  navIndicator.style.transform = "translate(" + el.offsetLeft + "px," + el.offsetTop + "px)";
+  navIndicator.style.width = el.offsetWidth + "px";
+  navIndicator.style.height = el.offsetHeight + "px";
+  navIndicator.style.opacity = "1";
+  if (!animate) { void navIndicator.offsetWidth; navIndicator.classList.remove("no-anim"); }
+}
+
+function openGroupOf(a) {
+  const sub = a.closest(".nav-sub");
+  const group = sub && sub.previousElementSibling;
+  if (group && !group.classList.contains("open")) group.classList.add("open");
+}
+
+function showPage(a) {
+  if (a.classList.contains("active")) return;
+  navLinks.forEach(x => { x.classList.remove("active"); x.removeAttribute("aria-current"); });
+  a.classList.add("active");
+  a.setAttribute("aria-current", "page");
+  openGroupOf(a);
+  $$(".page").forEach(p => p.classList.add("hidden"));
+  currentPage = a.dataset.page;
+  $("#page-" + currentPage).classList.remove("hidden");
+  moveIndicator(a);
+  refreshPage(currentPage);
+}
+
+navLinks.forEach(a => {
+  a.addEventListener("click", () => showPage(a));
+  a.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); showPage(a); }
   });
 });
-$("#nav-group-proxy").addEventListener("click", () => {
-  $("#nav-group-proxy").classList.toggle("open");
+
+/* 分组头：开合（500ms 复杂转场），指示器随状态滑动 */
+$$("nav a.nav-group").forEach(g => {
+  const toggle = () => {
+    g.classList.toggle("open");
+    requestAnimationFrame(() => moveIndicator(indicatorTarget()));
+  };
+  g.addEventListener("click", toggle);
+  g.addEventListener("keydown", e => {
+    if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
+  });
 });
-$("#nav-group-mcp").addEventListener("click", () => {
-  $("#nav-group-mcp").classList.toggle("open");
+
+let navResizeRaf = 0;
+window.addEventListener("resize", () => {
+  cancelAnimationFrame(navResizeRaf);
+  navResizeRaf = requestAnimationFrame(() => moveIndicator(indicatorTarget(), false));
 });
+
+requestAnimationFrame(() => moveIndicator(indicatorTarget(), false));
 
 function refreshPage(page) {
   if (page === "overview") { loadOverview(); loadHeartbeat(); }

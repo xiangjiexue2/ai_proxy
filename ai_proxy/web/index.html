@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>ai_proxy // 控制台</title>
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='24' fill='%23dbeafe'/%3E%3Cpath d='M30 66 L50 30 L70 66 M37 54 H63' stroke='%232563eb' stroke-width='7' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-<link rel="stylesheet" href="/static/style.css?v=6">
+<link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
 <div class="bg-grid"></div>
@@ -17,18 +17,19 @@
     <div class="brand"><span class="brand-dot"></span>ai_proxy</div>
     <div class="brand-sub">LLM GATEWAY CONSOLE</div>
     <nav>
-      <a data-page="overview" class="active">◈ 概览</a>
-      <a class="nav-group open" id="nav-group-proxy"><span class="arrow">▸</span>⚙ 模型代理</a>
-      <div class="nav-sub">
-        <a data-page="proxy">代理设置</a>
-        <a data-page="cache">报文缓存</a>
-      </div>
-      <a class="nav-group open" id="nav-group-mcp"><span class="arrow">▸</span>⌬ MCP 服务</a>
-      <div class="nav-sub">
-        <a data-page="mcp">服务设置</a>
-        <a data-page="mcp-cache">报文缓存</a>
-      </div>
-      <a data-page="server">☰ 整体设置</a>
+      <span class="nav-indicator" id="nav-indicator" aria-hidden="true"></span>
+      <a data-page="overview" class="active" tabindex="0" aria-current="page">◈ 概览</a>
+      <a class="nav-group open" id="nav-group-proxy" tabindex="0"><span class="arrow">▸</span>⚙ 模型代理</a>
+      <div class="nav-sub"><div class="nav-sub-inner">
+        <a data-page="proxy" tabindex="0">代理设置</a>
+        <a data-page="cache" tabindex="0">报文缓存</a>
+      </div></div>
+      <a class="nav-group open" id="nav-group-mcp" tabindex="0"><span class="arrow">▸</span>⌬ MCP 服务</a>
+      <div class="nav-sub"><div class="nav-sub-inner">
+        <a data-page="mcp" tabindex="0">服务设置</a>
+        <a data-page="mcp-cache" tabindex="0">报文缓存</a>
+      </div></div>
+      <a data-page="server" tabindex="0">☰ 整体设置</a>
     </nav>
     <div class="side-foot">
       <div id="port-info">—</div>
@@ -290,6 +291,6 @@
 </div>
 <div id="toast"></div>
 <div id="chart-tip" class="chart-tip hidden"></div>
-<script src="/static/app.js?v=6"></script>
+<script src="/static/app.js?v=7"></script>
 </body>
 </html>
