@@ -218,22 +218,23 @@ async function loadOverview() {
     setText("#st-all-err-sub", "历史累计");
 
     if (drillDate) {
-      await renderHourView(drillDate);
-    } else {
+      try {
+        await renderHourPair(drillDate);
+      } catch (e) {
+        toast("加载小时数据失败: " + e.message, false);
+        drillDate = null;
+      }
+    }
+    if (!drillDate) {
       setUsageView("daily");
       dailyGeom = drawChart($("#usage-chart"), u.days, "daily", null);
-    }
-
-    // 请求时长卡片（加载失败不影响用量展示）
-    try {
-      const l = await api("/api/latency?days=14");
-      if (latencyDrillDate) {
-        await renderLatencyHourView(latencyDrillDate);
-      } else {
+      // 请求时长卡片（加载失败不影响用量展示）
+      try {
+        const l = await api("/api/latency?days=14");
         setLatencyView("daily");
         latencyDailyGeom = drawLatencyChart($("#latency-chart"), l.days, "daily", null);
-      }
-    } catch (e) { /* 保留旧图 */ }
+      } catch (e) { /* 保留旧图 */ }
+    }
 
     const tb = $("#model-table tbody");
     tb.innerHTML = "";
@@ -335,35 +336,56 @@ function setUsageView(mode, day, sub) {
   }
 }
 
-async function renderHourView(day) {
-  const d = await api("/api/usage/hour?day=" + day);
+/* 两张卡片的小时视图一起渲染（下钻 / 返回联动） */
+async function renderHourPair(day) {
+  const [d, l] = await Promise.all([
+    api("/api/usage/hour?day=" + day),
+    api("/api/latency/hour?day=" + day),
+  ]);
   const h = d.hours;
   const tot = h.reduce((s, x) => s + x.prompt_tokens + x.completion_tokens, 0);
   const reqs = h.reduce((s, x) => s + x.requests, 0);
   setUsageView("hour", day, "总 " + fmtNum(tot) + " tokens / " + reqs + " 请求");
   hourGeom = drawChart($("#hour-chart"), h, "hour");
+  const lh = l.hours;
+  const lreqs = lh.reduce((s, x) => s + x.requests, 0);
+  setLatencyView("hour", day, lreqs ? lreqs + " 请求" : "无数据");
+  latencyHourGeom = drawLatencyChart($("#latency-hour-chart"), lh, "hour");
 }
 
 async function openHour(day) {
   drillDate = day;
   try {
-    await renderHourView(day);
-  } catch (e) { toast("加载小时数据失败: " + e.message, false); }
+    await renderHourPair(day);
+  } catch (e) {
+    drillDate = null;
+    setUsageView("daily");
+    setLatencyView("daily");
+    loadOverview();
+    toast("加载小时数据失败: " + e.message, false);
+  }
 }
 function closeHour() {
   drillDate = null;
   setUsageView("daily");
+  setLatencyView("daily");
   loadOverview();
 }
-$("#usage-chart").addEventListener("click", ev => {
-  const r = ev.target.getBoundingClientRect();
-  const x = ev.clientX - r.left;
-  const hit = dailyGeom.find(b => x >= b.x0 && x < b.x1 && b.day);
-  if (!hit) return;
-  if (drillDate === hit.day) closeHour();
-  else openHour(hit.day);
-});
+/* 点击任一卡片的某天 → 两卡同时下钻；再点同一天 → 两卡同时返回 */
+function bindDayDrill(canvas, getGeom) {
+  canvas.addEventListener("click", ev => {
+    const r = canvas.getBoundingClientRect();
+    const x = ev.clientX - r.left;
+    const hit = getGeom().find(b => x >= b.x0 && x < b.x1 && b.day);
+    if (!hit) return;
+    if (drillDate === hit.day) closeHour();
+    else openHour(hit.day);
+  });
+}
+bindDayDrill($("#usage-chart"), () => dailyGeom);
+bindDayDrill($("#latency-chart"), () => latencyDailyGeom);
 $("#hour-close").addEventListener("click", closeHour);
+$("#latency-hour-close").addEventListener("click", closeHour);
 
 /* ---- 图表柱条悬停：展示该柱条实际数值 ---- */
 const chartTip = $("#chart-tip");
@@ -406,7 +428,7 @@ function fmtMs(v) {
 
 const LAT_COLORS = { p5: "#059669", p50: "#3b82f6", p95: "#d97706" };
 
-/* 折线图：三条分位数序列；无数据点断线；返回列几何供点击下钻 */
+/* 折线图：三条分位数序列；无数据的小时/天不画点，相邻有点的项直接连线（跨空档），线从第一个数据点起、到最后一个数据点止；返回列几何供点击下钻 */
 function drawLatencyChart(canvas, data, mode, activeDay) {
   if (!canvas) return [];
   const dpr = window.devicePixelRatio || 1;
@@ -463,11 +485,12 @@ function drawLatencyChart(canvas, data, mode, activeDay) {
     ctx.strokeStyle = LAT_COLORS[key];
     ctx.lineWidth = key === "p50" ? 2 : 1.4;
     ctx.beginPath();
-    let started = false;
+    let last = -1;  // 上一个有数据的列：空档不画点，直接连到下一个有数据的点
     data.forEach((d, i) => {
-      if (d[key] == null) { started = false; return; }
-      if (!started) { ctx.moveTo(px(i), py(d[key])); started = true; }
+      if (d[key] == null) return;
+      if (last === -1) ctx.moveTo(px(i), py(d[key]));
       else ctx.lineTo(px(i), py(d[key]));
+      last = i;
     });
     ctx.stroke();
     data.forEach((d, i) => {
@@ -488,8 +511,7 @@ function drawLatencyChart(canvas, data, mode, activeDay) {
   return geom;
 }
 
-/* ---- 小时下钻（与按天视图共用同一卡片，canvas 切换；下钻状态独立于用量图表） ---- */
-let latencyDrillDate = null;
+/* ---- 下钻状态（下钻日期与用量图表共用 drillDate：两卡同时下钻 / 同时返回，见 openHour / closeHour） ---- */
 let latencyDailyGeom = [];
 let latencyHourGeom = [];
 
@@ -506,35 +528,6 @@ function setLatencyView(mode, day, sub) {
       (sub ? ' <span class="muted">' + sub + '</span>' : '');
   }
 }
-
-async function renderLatencyHourView(day) {
-  const d = await api("/api/latency/hour?day=" + day);
-  const h = d.hours;
-  const reqs = h.reduce((s, x) => s + x.requests, 0);
-  setLatencyView("hour", day, reqs ? reqs + " 请求" : "无数据");
-  latencyHourGeom = drawLatencyChart($("#latency-hour-chart"), h, "hour");
-}
-
-async function openLatencyHour(day) {
-  latencyDrillDate = day;
-  try {
-    await renderLatencyHourView(day);
-  } catch (e) { toast("加载小时数据失败: " + e.message, false); }
-}
-function closeLatencyHour() {
-  latencyDrillDate = null;
-  setLatencyView("daily");
-  loadOverview();
-}
-$("#latency-chart").addEventListener("click", ev => {
-  const r = ev.target.getBoundingClientRect();
-  const x = ev.clientX - r.left;
-  const hit = latencyDailyGeom.find(b => x >= b.x0 && x < b.x1 && b.day);
-  if (!hit) return;
-  if (latencyDrillDate === hit.day) closeLatencyHour();
-  else openLatencyHour(hit.day);
-});
-$("#latency-hour-close").addEventListener("click", closeLatencyHour);
 
 /* ---- 折线图悬停：展示该点实际分位数值 ---- */
 function bindLatencyTip(canvas, getGeom, isDay) {
@@ -569,7 +562,6 @@ $("#usage-reset").addEventListener("click", async () => {
   try {
     await api("/api/usage/reset", { method: "POST" });
     drillDate = null;
-    latencyDrillDate = null;
     toast("统计已重置");
     loadOverview();
   } catch (e) { toast(e.message, false); }
