@@ -372,5 +372,6 @@ class ProxyHandler:
                 request_body=body_s, response_body=resp_s,
                 max_entries=cfg.max_cache_entries,
             )
+            self.db.record_latency(latency_ms)
         except Exception:
             pass

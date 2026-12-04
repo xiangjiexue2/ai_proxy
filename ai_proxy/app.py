@@ -422,7 +422,7 @@ def create_app(data_dir: str | Path) -> Starlette:
             }).encode("utf-8")
             t0 = time.monotonic()
             client = httpx2.AsyncClient(
-                verify=cfg.verify_ssl, timeout=min(cfg.timeout_seconds, 30.0),
+                verify=cfg.verify_ssl, timeout=cfg.timeout_seconds,
                 follow_redirects=False)
             try:
                 resp = await client.send(
@@ -611,6 +611,18 @@ def create_app(data_dir: str | Path) -> Starlette:
         except ValueError:
             raise HTTPException(400, "日期格式无效（需要 YYYY-MM-DD）")
         return _json({"date": day, "hours": data_store.hour_usage(day)})
+
+    def get_latency(request: Request):
+        days = max(1, min(_int_param(request, "days", 14), 365))
+        return _json({"days": data_store.latency_daily(days)})
+
+    def latency_hour(request: Request):
+        day = request.query_params.get("day", "")
+        try:
+            date.fromisoformat(day)
+        except ValueError:
+            raise HTTPException(400, "日期格式无效（需要 YYYY-MM-DD）")
+        return _json({"date": day, "hours": data_store.hour_latency(day)})
 
     def usage_reset(request: Request):
         data_store.clear_usage()
@@ -918,6 +930,8 @@ def create_app(data_dir: str | Path) -> Starlette:
             Route("/api/heartbeat", get_heartbeat, methods=["GET"]),
             Route("/api/usage", get_usage, methods=["GET"]),
             Route("/api/usage/hour", usage_hour, methods=["GET"]),
+            Route("/api/latency", get_latency, methods=["GET"]),
+            Route("/api/latency/hour", latency_hour, methods=["GET"]),
             Route("/api/usage/reset", usage_reset, methods=["POST"]),
             Route("/api/cache", list_cache, methods=["GET"]),
             Route("/api/cache/clear", cache_clear, methods=["POST"]),

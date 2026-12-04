@@ -224,6 +224,17 @@ async function loadOverview() {
       dailyGeom = drawChart($("#usage-chart"), u.days, "daily", null);
     }
 
+    // 请求时长卡片（加载失败不影响用量展示）
+    try {
+      const l = await api("/api/latency?days=14");
+      if (latencyDrillDate) {
+        await renderLatencyHourView(latencyDrillDate);
+      } else {
+        setLatencyView("daily");
+        latencyDailyGeom = drawLatencyChart($("#latency-chart"), l.days, "daily", null);
+      }
+    } catch (e) { /* 保留旧图 */ }
+
     const tb = $("#model-table tbody");
     tb.innerHTML = "";
     for (const m of u.by_model) {
@@ -384,11 +395,181 @@ function bindChartTip(canvas, getGeom, isDay) {
 bindChartTip($("#usage-chart"), () => dailyGeom, true);
 bindChartTip($("#hour-chart"), () => hourGeom, false);
 
+/* ================= 请求时长（P5 / P50 / P95 分位折线图） ================= */
+
+function fmtMs(v) {
+  if (v == null) return "—";
+  if (v < 1000) return Math.round(v) + "ms";
+  const s = v / 1000;
+  return (s < 10 ? s.toFixed(2) : s < 100 ? s.toFixed(1) : String(Math.round(s))) + "s";
+}
+
+const LAT_COLORS = { p5: "#059669", p50: "#3b82f6", p95: "#d97706" };
+
+/* 折线图：三条分位数序列；无数据点断线；返回列几何供点击下钻 */
+function drawLatencyChart(canvas, data, mode, activeDay) {
+  if (!canvas) return [];
+  const dpr = window.devicePixelRatio || 1;
+  const W = canvas.clientWidth || 640;
+  const H = canvas.clientHeight || 240;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  const ctx = canvas.getContext("2d");
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.clearRect(0, 0, W, H);
+
+  const isDay = mode === "daily";
+  const labels = isDay ? data.map(d => d.day.slice(5)) : data.map(d => d.hour + "时");
+  const padL = 54, padR = 10, padT = 16, padB = 28;
+  const cw = W - padL - padR, ch = H - padT - padB;
+  const top = niceMax(Math.max(1, ...data.map(d => d.p95 ?? 0)));
+
+  ctx.font = "10.5px 'JetBrains Mono', 'Cascadia Code', Consolas, monospace";
+  ctx.textBaseline = "middle";
+  for (let i = 0; i <= 4; i++) {
+    const y = padT + ch - (ch * i) / 4;
+    ctx.strokeStyle = "rgba(37,99,235,.10)";
+    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    ctx.fillStyle = "#7d8ca6";
+    ctx.textAlign = "left";
+    ctx.fillText(fmtMs((top * i) / 4), 8, y);
+  }
+
+  const n = data.length;
+  const slot = cw / n;
+  const px = i => padL + slot * (i + 0.5);
+  const py = v => padT + ch - (v / top) * ch;
+
+  if (isDay && activeDay) {
+    const ai = data.findIndex(d => d.day === activeDay);
+    if (ai >= 0) {
+      ctx.strokeStyle = "rgba(37,99,235,.35)";
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(px(ai), padT); ctx.lineTo(px(ai), padT + ch); ctx.stroke();
+      ctx.setLineDash([]);
+    }
+  }
+
+  ctx.textAlign = "center";
+  const showLabel = i => isDay ? (i % 2 === 1) : (i % 3 === 0);
+  for (let i = 0; i < n; i++) {
+    if (!showLabel(i)) continue;
+    const active = isDay && activeDay && data[i].day === activeDay;
+    ctx.fillStyle = active ? "#1d4ed8" : "#7d8ca6";
+    ctx.fillText(labels[i], px(i), H - 10);
+  }
+
+  for (const key of ["p5", "p50", "p95"]) {
+    ctx.strokeStyle = LAT_COLORS[key];
+    ctx.lineWidth = key === "p50" ? 2 : 1.4;
+    ctx.beginPath();
+    let started = false;
+    data.forEach((d, i) => {
+      if (d[key] == null) { started = false; return; }
+      if (!started) { ctx.moveTo(px(i), py(d[key])); started = true; }
+      else ctx.lineTo(px(i), py(d[key]));
+    });
+    ctx.stroke();
+    data.forEach((d, i) => {
+      if (d[key] == null) return;
+      ctx.beginPath();
+      ctx.arc(px(i), py(d[key]), 2.6, 0, Math.PI * 2);
+      ctx.fillStyle = LAT_COLORS[key];
+      ctx.fill();
+    });
+  }
+  ctx.lineWidth = 1;
+
+  const geom = [];
+  data.forEach((d, i) => {
+    geom.push({ x0: padL + slot * i, x1: padL + slot * (i + 1),
+                day: isDay ? d.day : null, data: d });
+  });
+  return geom;
+}
+
+/* ---- 小时下钻（与按天视图共用同一卡片，canvas 切换；下钻状态独立于用量图表） ---- */
+let latencyDrillDate = null;
+let latencyDailyGeom = [];
+let latencyHourGeom = [];
+
+function setLatencyView(mode, day, sub) {
+  const daily = mode === "daily";
+  $("#latency-chart").classList.toggle("hidden", !daily);
+  $("#latency-hour-chart").classList.toggle("hidden", daily);
+  $("#latency-hour-close").classList.toggle("hidden", daily);
+  const t = $("#latency-title");
+  if (daily) {
+    t.innerHTML = '请求时长  近 14 天 <span class="muted">点击数据点下钻分时分位</span>';
+  } else {
+    t.innerHTML = esc(day) + "  分时分位" +
+      (sub ? ' <span class="muted">' + sub + '</span>' : '');
+  }
+}
+
+async function renderLatencyHourView(day) {
+  const d = await api("/api/latency/hour?day=" + day);
+  const h = d.hours;
+  const reqs = h.reduce((s, x) => s + x.requests, 0);
+  setLatencyView("hour", day, reqs ? reqs + " 请求" : "无数据");
+  latencyHourGeom = drawLatencyChart($("#latency-hour-chart"), h, "hour");
+}
+
+async function openLatencyHour(day) {
+  latencyDrillDate = day;
+  try {
+    await renderLatencyHourView(day);
+  } catch (e) { toast("加载小时数据失败: " + e.message, false); }
+}
+function closeLatencyHour() {
+  latencyDrillDate = null;
+  setLatencyView("daily");
+  loadOverview();
+}
+$("#latency-chart").addEventListener("click", ev => {
+  const r = ev.target.getBoundingClientRect();
+  const x = ev.clientX - r.left;
+  const hit = latencyDailyGeom.find(b => x >= b.x0 && x < b.x1 && b.day);
+  if (!hit) return;
+  if (latencyDrillDate === hit.day) closeLatencyHour();
+  else openLatencyHour(hit.day);
+});
+$("#latency-hour-close").addEventListener("click", closeLatencyHour);
+
+/* ---- 折线图悬停：展示该点实际分位数值 ---- */
+function bindLatencyTip(canvas, getGeom, isDay) {
+  canvas.addEventListener("mousemove", ev => {
+    const r = canvas.getBoundingClientRect();
+    const x = ev.clientX - r.left;
+    const b = getGeom().find(g => x >= g.x0 && x < g.x1 && g.data);
+    if (!b) { chartTip.classList.add("hidden"); return; }
+    const d = b.data;
+    const label = isDay ? d.day : String(d.hour).padStart(2, "0") + ":00";
+    chartTip.innerHTML =
+      '<div class="tip-title">' + esc(label) + '</div>' +
+      '<div><i class="lg lg-p5"></i>P5 <b>' + fmtMs(d.p5) + '</b></div>' +
+      '<div><i class="lg lg-p50"></i>P50 <b>' + fmtMs(d.p50) + '</b></div>' +
+      '<div><i class="lg lg-p95"></i>P95 <b>' + fmtMs(d.p95) + '</b></div>' +
+      '<div class="tip-total">' + fmtNum(d.requests) + ' 请求</div>';
+    chartTip.classList.remove("hidden");
+    const tw = chartTip.offsetWidth, th = chartTip.offsetHeight;
+    const px2 = Math.max(8, Math.min(ev.clientX - tw / 2, window.innerWidth - tw - 8));
+    let py2 = ev.clientY - th - 14;
+    if (py2 < 8) py2 = ev.clientY + 18;
+    chartTip.style.left = px2 + "px";
+    chartTip.style.top = py2 + "px";
+  });
+  canvas.addEventListener("mouseleave", () => chartTip.classList.add("hidden"));
+}
+bindLatencyTip($("#latency-chart"), () => latencyDailyGeom, true);
+bindLatencyTip($("#latency-hour-chart"), () => latencyHourGeom, false);
+
 $("#usage-reset").addEventListener("click", async () => {
-  if (!confirm("重置全部用量统计（今日 / 本月 / 历史 / 小时明细）？此操作不可恢复。")) return;
+  if (!confirm("重置全部用量统计（今日 / 本月 / 历史 / 请求时长）？此操作不可恢复。")) return;
   try {
     await api("/api/usage/reset", { method: "POST" });
     drillDate = null;
+    latencyDrillDate = null;
     toast("统计已重置");
     loadOverview();
   } catch (e) { toast(e.message, false); }

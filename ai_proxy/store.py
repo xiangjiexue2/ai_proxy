@@ -65,7 +65,23 @@ CREATE TABLE IF NOT EXISTS mcp_cache (
     response_body TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_mcp_cache_svc ON mcp_cache (svc_id, id);
+CREATE TABLE IF NOT EXISTS request_latency (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    day TEXT NOT NULL,
+    hour INTEGER NOT NULL,
+    duration_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_request_latency_day ON request_latency (day);
 """
+
+
+def _percentile(vals: list[float], q: float) -> float:
+    """线性插值分位数（numpy 默认口径）；vals 非空。"""
+    s = sorted(vals)
+    k = (len(s) - 1) * q / 100.0
+    f = int(k)
+    c = min(f + 1, len(s) - 1)
+    return s[f] + (s[c] - s[f]) * (k - f)
 
 
 class DataStore:
@@ -77,6 +93,10 @@ class DataStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.executescript(_SCHEMA)
+        self._conn.execute(
+            "DELETE FROM request_latency WHERE day < ?",
+            ((date.today() - timedelta(days=90)).isoformat(),),
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -112,6 +132,18 @@ class DataStore:
                      requests = requests + 1,
                      errors = errors + excluded.errors""",
                 (day, hour, model or "unknown", p, c, e),
+            )
+            self._conn.commit()
+
+    def record_latency(self, duration_ms: int | float) -> None:
+        """记录一次请求的端到端时长（ms）；day/hour 按当前时间归属，供分位数统计。"""
+        if duration_ms is None or duration_ms < 0:
+            return
+        hour = time.localtime(time.time()).tm_hour
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO request_latency (day, hour, duration_ms) VALUES (?, ?, ?)",
+                (date.today().isoformat(), hour, int(duration_ms)),
             )
             self._conn.commit()
 
@@ -159,7 +191,48 @@ class DataStore:
         with self._lock:
             self._conn.execute("DELETE FROM usage_daily")
             self._conn.execute("DELETE FROM usage_hourly")
+            self._conn.execute("DELETE FROM request_latency")
             self._conn.commit()
+
+    # ---------------- 请求时长（分位数） ----------------
+    @staticmethod
+    def _latency_stats(vals: list[int]) -> dict[str, Any]:
+        if not vals:
+            return {"requests": 0, "p5": None, "p50": None, "p95": None}
+        return {
+            "requests": len(vals),
+            "p5": round(_percentile(vals, 5), 1),
+            "p50": round(_percentile(vals, 50), 1),
+            "p95": round(_percentile(vals, 95), 1),
+        }
+
+    def latency_daily(self, days: int) -> list[dict[str, Any]]:
+        """近 N 天请求时长分位数（ms，p5/p50/p95）；无数据的天为 None。"""
+        start = (date.today() - timedelta(days=days - 1)).isoformat()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT day, duration_ms FROM request_latency WHERE day >= ? ORDER BY day",
+                (start,),
+            ).fetchall()
+        by_day: dict[str, list[int]] = {}
+        for r in rows:
+            by_day.setdefault(r[0], []).append(int(r[1]))
+        out = []
+        for i in range(days):
+            day = (date.today() - timedelta(days=days - 1 - i)).isoformat()
+            out.append({"day": day, **self._latency_stats(by_day.get(day, []))})
+        return out
+
+    def hour_latency(self, day: str) -> list[dict[str, Any]]:
+        """某日 24 小时请求时长分位数（无数据的小时为 None）。"""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT hour, duration_ms FROM request_latency WHERE day = ?", (day,)
+            ).fetchall()
+        by_hour: dict[int, list[int]] = {}
+        for r in rows:
+            by_hour.setdefault(int(r[0]), []).append(int(r[1]))
+        return [{"hour": h, **self._latency_stats(by_hour.get(h, []))} for h in range(24)]
 
     # ---------------- 报文缓存 ----------------
     def add_cache(self, *, method: str, path: str, status: int | None, is_stream: bool,

@@ -183,12 +183,15 @@ h4 { margin: 18px 0 8px; font-family: var(--mono); font-size: 11px; font-weight:
 .stat-sub { font-family: var(--mono); font-size: 11px; color: var(--muted); margin-top: 7px; letter-spacing: 0.06em; }
 
 /* ---------- 图表 ---------- */
-#usage-chart, #hour-chart { width: 100%; height: 240px; display: block; }
-#usage-chart.hidden, #hour-chart.hidden { display: none; }
+#usage-chart, #hour-chart, #latency-chart, #latency-hour-chart { width: 100%; height: 240px; display: block; }
+#usage-chart.hidden, #hour-chart.hidden, #latency-chart.hidden, #latency-hour-chart.hidden { display: none; }
 .legend { font-family: var(--mono); font-size: 11.5px; color: var(--muted); display: flex; gap: 14px; align-items: center; letter-spacing: 0.05em; }
 .lg { display: inline-block; width: 10px; height: 10px; border-radius: 3px; margin-right: 6px; vertical-align: -1px; }
 .lg-prompt { background: var(--cyan); }
 .lg-comp { background: #3b82f6; }
+.lg-p5 { background: var(--green); }
+.lg-p50 { background: #3b82f6; }
+.lg-p95 { background: var(--amber); }
 
 /* 柱条悬停提示 */
 .chart-tip {
