@@ -48,11 +48,22 @@ class McpService:
 
 
 @dataclass
+class CronJob:
+    id: str
+    name: str
+    script: str = ""         # Python 文件绝对路径（每次触发执行最新文件内容）
+    cron: str = "* * * * *"  # 5 段 cron：分 时 日 月 周（周 0=周日）
+    enabled: bool = False    # 随 ai_proxy 启动（立即开始周期触发）
+
+
+@dataclass
 class AppConfig:
     proxy: ProxyConfig = field(default_factory=ProxyConfig)
     proxy_listen_port: int = 0       # 0 = 转发服务与控制台共用端口；非 0 = 转发服务额外监听该端口
     venv_python: str = ""            # 虚拟环境 python（目录或可执行文件路径），空 = 当前解释器
     mcp_services: list[McpService] = field(default_factory=list)
+    cron_jobs: list[CronJob] = field(default_factory=list)
+    cron_log_lines: int = 200        # 定时任务脚本输出保留最近 N 条
 
 
 def _decode_extra_headers(v: Any) -> dict[str, str]:
@@ -99,11 +110,24 @@ def _decode_config(data: dict[str, Any]) -> AppConfig:
                 log_lines=max(10, min(5000, int(s.get("log_lines", 200) or 200))),
             )
         )
+    jobs: list[CronJob] = []
+    for j in data.get("cron_jobs", []) or []:
+        jobs.append(
+            CronJob(
+                id=str(j.get("id", "")),
+                name=str(j.get("name", "")),
+                script=str(j.get("script", "")),
+                cron=str(j.get("cron", "") or "* * * * *").strip(),
+                enabled=bool(j.get("enabled", False)),
+            )
+        )
     return AppConfig(
         proxy=proxy,
         proxy_listen_port=max(0, min(65535, int(data.get("proxy_listen_port", 0) or 0))),
         venv_python=str(data.get("venv_python", "")),
         mcp_services=services,
+        cron_jobs=jobs,
+        cron_log_lines=max(10, min(5000, int(data.get("cron_log_lines", 200) or 200))),
     )
 
 

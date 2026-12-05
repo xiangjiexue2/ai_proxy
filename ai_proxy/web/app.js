@@ -133,6 +133,7 @@ function refreshPage(page) {
   else if (page === "proxy") { loadConfigForm(); loadProbe(); }
   else if (page === "mcp") loadMcp();
   else if (page === "mcp-cache") loadMcpCache();
+  else if (page === "cron") loadCron();
   else if (page === "server") loadConfigForm();
   else if (page === "cache") loadCache();
 }
@@ -838,6 +839,211 @@ $("#mcp-add").addEventListener("click", async () => {
   } catch (e) { toast(e.message, false); }
 });
 
+/* ================= 定时任务 ================= */
+
+let editingCronId = null;   // 非空 = 表单处于编辑模式
+
+function resetCronForm() {
+  editingCronId = null;
+  $("#cron-form-title").textContent = "新增任务";
+  $("#cron-save").textContent = "新增任务";
+  $("#cron-cancel").classList.add("hidden");
+  $("#c-name").value = ""; $("#c-script").value = "";
+  $("#c-cron").value = "* * * * *"; $("#c-enabled").checked = false;
+}
+
+async function loadCron() {
+  try {
+    const { items, cron_log_lines } = await api("/api/cron");
+    setText("#cron-count", items.length ? items.length + " 个任务" : "");
+    const wrap = $("#cron-list");
+    const cards = items.map(cronCard);
+    wrap.innerHTML = items.length ? "" :
+      '<div class="card empty">还没有定时任务。在上方表单添加一个——填写 Python 文件路径与 cron 表达式即可。</div>';
+    for (const c of cards) wrap.appendChild(c);
+    const sel = $("#cron-log-job");
+    const curSel = sel.value;
+    sel.innerHTML = '<option value="">全部任务</option>' +
+      items.map(j => `<option value="${j.id}">${esc(j.name)}</option>`).join("");
+    if (curSel) sel.value = curSel;
+    const linesInput = $("#cron-lines");
+    if (document.activeElement !== linesInput) linesInput.value = cron_log_lines;
+    loadCronLogs();
+  } catch (e) { toast("加载定时任务失败: " + e.message, false); }
+}
+
+function cronCard(j) {
+  const el = document.createElement("div");
+  el.className = "card mcp-card";
+  const running = j.status === "running";
+  const started = j.status === "started" || running;
+  const dot = started ? "green" : "gray";
+  const st = running ? "EXECUTING" : started ? "STARTED" : "STOPPED";
+  el.innerHTML =
+    '<div class="mcp-head">' +
+    `<span class="dot ${dot}"></span>` +
+    '<div class="mcp-title">' +
+    `<div class="mcp-name">${esc(j.name)}<span class="mcp-status muted">${esc(st)}${j.enabled ? "  AUTO-START" : ""}</span></div>` +
+    `<div class="mcp-cmd mono">${esc(j.script)}　CRON ${esc(j.cron)}${j.pid ? "　PID " + j.pid : ""}</div>` +
+    "</div>" +
+    '<div class="mcp-actions">' +
+    (started
+      ? '<button class="btn secondary" data-act="stop">停止</button>'
+      : '<button class="btn" data-act="start">启动</button>') +
+    '<button class="btn ghost" data-act="edit">编辑</button>' +
+    '<button class="btn ghost danger" data-act="del">删除</button>' +
+    "</div></div>";
+  const act = name => el.querySelector('[data-act="' + name + '"]');
+  if (act("start")) act("start").onclick = async () => {
+    try { await api(`/api/cron/${j.id}/start`, { method: "POST" }); toast("已启动"); loadCron(); }
+    catch (e) { toast(e.message, false); }
+  };
+  if (act("stop")) act("stop").onclick = async () => {
+    try { await api(`/api/cron/${j.id}/stop`, { method: "POST" }); toast("已停止"); loadCron(); }
+    catch (e) { toast(e.message, false); }
+  };
+  act("edit").onclick = () => {
+    if (started) { toast("任务已启动，请先停止再编辑", false); return; }
+    editingCronId = j.id;
+    $("#cron-form-title").textContent = "编辑任务";
+    $("#cron-save").textContent = "保存修改";
+    $("#cron-cancel").classList.remove("hidden");
+    $("#c-name").value = j.name;
+    $("#c-cron").value = j.cron;
+    $("#c-script").value = j.script;
+    $("#c-enabled").checked = j.enabled;
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+  act("del").onclick = async () => {
+    if (!confirm(`确定删除任务「${j.name}」？（执行历史仍保留）`)) return;
+    try { await api(`/api/cron/${j.id}`, { method: "DELETE" }); toast("已删除"); loadCron(); }
+    catch (e) { toast(e.message, false); }
+  };
+  return el;
+}
+
+$("#cron-save").addEventListener("click", async () => {
+  const payload = {
+    name: $("#c-name").value.trim(),
+    cron: $("#c-cron").value.trim(),
+    script: $("#c-script").value.trim(),
+    enabled: $("#c-enabled").checked,
+  };
+  if (!payload.name) { toast("请填写任务名称", false); return; }
+  if (!payload.script) { toast("请填写脚本路径", false); return; }
+  try {
+    if (editingCronId) {
+      await api(`/api/cron/${editingCronId}`, { method: "PUT", body: JSON.stringify(payload) });
+      toast("已保存修改");
+      resetCronForm();
+    } else {
+      await api("/api/cron", { method: "POST", body: JSON.stringify(payload) });
+      toast("已添加" + (payload.enabled ? " 并启动" : ""));
+      resetCronForm();
+    }
+    loadCron();
+  } catch (e) { toast(e.message, false); }
+});
+
+$("#cron-cancel").addEventListener("click", resetCronForm);
+
+let cronLogItems = [];
+let cronLogOpenId = null;  // 当前展开的明细行 ID（跨自动刷新保留）
+
+async function loadCronLogs() {
+  try {
+    const jobId = $("#cron-log-job").value;
+    const { items } = await api("/api/cron/logs?limit=100" +
+      (jobId ? "&job_id=" + encodeURIComponent(jobId) : ""));
+    cronLogItems = items;
+    renderCronLogList();
+  } catch (e) { toast("加载执行历史失败: " + e.message, false); }
+}
+
+function renderCronLogList() {
+  const tb = $("#cron-log-tbody");
+  tb.innerHTML = "";
+  $$(".cron-log-detail-row").forEach(r => r.remove());
+  if (!cronLogItems.length) {
+    cronLogOpenId = null;
+    tb.innerHTML = '<tr><td colspan="6"><span class="muted">暂无执行记录 —— 启动任务后，cron 命中即自动执行并记录输出</span></td></tr>';
+    return;
+  }
+  let reopened = false;
+  for (const it of cronLogItems) {
+    const tr = document.createElement("tr");
+    tr.className = "clickable";
+    const badge = it.status === "ok" ? '<span class="badge green">OK</span>'
+      : it.status === "error" ? '<span class="badge red">ERROR</span>'
+      : `<span class="badge gray">${esc(it.status || "—")}</span>`;
+    tr.innerHTML =
+      `<td class="mono">${fmtTime(it.ts)}</td>` +
+      `<td>${esc(it.job_name || "")}</td>` +
+      `<td>${badge}</td>` +
+      `<td class="mono">${it.duration_ms != null ? it.duration_ms + " ms" : "—"}</td>` +
+      `<td class="mono">${it.exit_code != null ? it.exit_code : "—"}</td>` +
+      `<td><span class="err-preview" title="点击展开">${esc((it.preview || "").slice(0, 120))}</span></td>`;
+    tr.addEventListener("click", () => toggleCronLogDetail(tr, it.id));
+    tb.appendChild(tr);
+    if (!reopened && it.id === cronLogOpenId) {
+      reopened = true;
+      toggleCronLogDetail(tr, it.id);  // 保留展开状态：刷新后自动重新展开原行
+    }
+  }
+  if (!reopened) cronLogOpenId = null;
+}
+
+async function toggleCronLogDetail(tr, id) {
+  const prev = $("#cron-log-detail-" + id);
+  if (prev) { prev.remove(); cronLogOpenId = null; return; }
+  $$(".cron-log-detail-row").forEach(r => r.remove());
+  cronLogOpenId = id;
+  const row = document.createElement("tr");
+  row.className = "cron-log-detail-row cache-detail-row";
+  row.innerHTML = '<td colspan="6"><div class="cache-detail" id="cron-log-detail-' + id +
+    '"><span class="muted">加载中…</span></div></td>';
+  tr.after(row);
+  try {
+    const d = await api("/api/cron/logs/" + id);
+    const box = $("#cron-log-detail-" + id);
+    if (!box) return;
+    const badge = d.status === "ok" ? "green" : d.status === "error" ? "red" : "gray";
+    box.innerHTML =
+      '<div class="detail-meta">' +
+      `<span class="badge ${badge}">${esc(d.status || "—")}${d.exit_code != null ? "  exit " + d.exit_code : ""}</span>` +
+      `<span class="muted">${fmtTime(d.ts)}  ${esc(d.job_name || "")}${d.duration_ms != null ? "  " + d.duration_ms + " ms" : ""}</span>` +
+      "</div>" +
+      '<div class="detail-grid"><div><div class="detail-label">输出（stdout + stderr）</div>' +
+      '<div class="detail-box">' + esc(d.output || "（无输出）") + "</div></div></div>";
+  } catch (e) {
+    const box = $("#cron-log-detail-" + id);
+    if (box) box.innerHTML = '<span class="warn">加载失败：' + esc(e.message) + "</span>";
+  }
+}
+
+$("#cron-log-job").addEventListener("change", () => loadCronLogs());
+
+$("#cron-lines-save").addEventListener("click", async () => {
+  const n = parseInt($("#cron-lines").value, 10);
+  if (Number.isNaN(n) || n < 10 || n > 5000) { toast("保留条数需在 10 - 5000 之间", false); return; }
+  try {
+    await api("/api/config", { method: "POST", body: JSON.stringify({ cron_log_lines: n }) });
+    toast("已保存（写入时按新条数裁剪）");
+    loadCron();
+  } catch (e) { toast(e.message, false); }
+});
+
+$("#cron-logs-clear").addEventListener("click", async () => {
+  const jobId = $("#cron-log-job").value;
+  const scope = jobId ? "该任务的执行历史" : "全部执行历史";
+  if (!confirm(`确定清空${scope}？`)) return;
+  try {
+    await api("/api/cron/logs/clear", { method: "POST",
+      body: JSON.stringify(jobId ? { job_id: jobId } : {}) });
+    toast("已清空"); loadCronLogs();
+  } catch (e) { toast(e.message, false); }
+});
+
 /* ================= MCP 报文缓存 ================= */
 
 let mcpCacheItems = [];
@@ -1116,6 +1322,7 @@ setInterval(() => {
   if (currentPage === "overview") loadOverview();
   else if (currentPage === "mcp") loadMcp();
   else if (currentPage === "mcp-cache") loadMcpCache();
+  else if (currentPage === "cron") loadCron();
   else if (currentPage === "cache") loadCache();
 }, 30000);
 

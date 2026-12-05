@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 import socket
+import sys
 import time
 import uuid
 from collections import deque
@@ -32,7 +33,8 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
 from . import __version__
-from .config import ConfigStore, McpService, mask_key, resolve_python
+from .config import ConfigStore, CronJob, McpService, mask_key, resolve_python
+from .cron import CronManager, validate_cron
 from .mcp import McpManager
 from .proxy import ProxyHandler
 from .store import DataStore
@@ -58,21 +60,30 @@ def create_app(data_dir: str | Path) -> Starlette:
     data_store = DataStore(data_dir / "ai_proxy.db")
     mcp = McpManager(config_store, data_store)
     proxy = ProxyHandler(config_store, data_store)
+    cron_mgr = CronManager(
+        config_store, data_store,
+        lambda: resolve_python(config_store.config.venv_python) or sys.executable)
+    cron_loop_task: asyncio.Task | None = None
 
     @asynccontextmanager
     async def lifespan(_):
-        nonlocal mcp_tools_task
+        nonlocal mcp_tools_task, cron_loop_task
         mcp.bind_loop(asyncio.get_running_loop(), root)
         mcp.auto_start()
+        cron_mgr.auto_start()
         await _sync_proxy_server()
         await _sync_mcp_proxies()
         await _apply_heartbeat_interval(config_store.config.proxy.heartbeat_interval_seconds)
         mcp_tools_task = asyncio.create_task(_mcp_tools_loop())
+        cron_loop_task = asyncio.create_task(cron_mgr.loop())
         try:
             yield
         finally:
             if mcp_tools_task and not mcp_tools_task.done():
                 mcp_tools_task.cancel()
+            if cron_loop_task and not cron_loop_task.done():
+                cron_loop_task.cancel()
+            cron_mgr.stop_all()
             for _sid in list(mcp_proxies.keys()):
                 await _stop_mcp_proxy(_sid)
             if hb_task and not hb_task.done():
@@ -367,6 +378,13 @@ def create_app(data_dir: str | Path) -> Starlette:
             if v and resolve_python(v) is None:
                 raise HTTPException(400, "虚拟环境 Python 地址无效（文件/目录不存在）")
             config_store.update_server({"venv_python": v})
+
+        if "cron_log_lines" in data:
+            try:
+                n = int(data["cron_log_lines"])
+            except (TypeError, ValueError):
+                raise HTTPException(400, "保留条数必须是数字")
+            config_store.config.cron_log_lines = max(10, min(5000, n))
 
         if "proxy_listen_port" in data:
             try:
@@ -761,6 +779,128 @@ def create_app(data_dir: str | Path) -> Starlette:
         finally:
             await client.aclose()
 
+    # ---------------- 定时任务 ----------------
+    def _cron_job(job_id: str):
+        return next((j for j in config_store.config.cron_jobs
+                     if j.id == job_id), None)
+
+    def cron_list(request: Request):
+        items = []
+        for j in config_store.config.cron_jobs:
+            running = cron_mgr.is_running(j.id)
+            items.append({
+                "id": j.id, "name": j.name, "script": j.script,
+                "cron": j.cron, "enabled": j.enabled,
+                "status": cron_mgr.status_of(j.id),
+                "executing": running,
+                "pid": cron_mgr.procs[j.id].pid if running else None,
+            })
+        return _json({"items": items,
+                      "cron_log_lines": config_store.config.cron_log_lines})
+
+    async def cron_create(request: Request):
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(400, "无效的 JSON 请求体")
+        name = str(data.get("name", "")).strip()
+        if not name:
+            raise HTTPException(400, "请填写任务名称")
+        script = str(data.get("script", "")).strip()
+        if not script or not Path(script).is_file():
+            raise HTTPException(400, "脚本文件不存在，请填写绝对路径")
+        try:
+            expr = validate_cron(str(data.get("cron", "")).strip())
+        except ValueError as e:
+            raise HTTPException(400, f"cron 表达式非法：{e}")
+        job = CronJob(id=uuid.uuid4().hex[:12], name=name, script=script,
+                      cron=expr, enabled=bool(data.get("enabled", False)))
+        config_store.config.cron_jobs.append(job)
+        config_store.save()
+        if job.enabled:
+            cron_mgr.start(job.id)
+        return _json({"ok": True, "id": job.id})
+
+    async def cron_update(request: Request):
+        job = _cron_job(request.path_params["job_id"])
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        if job.id in cron_mgr.started:
+            raise HTTPException(409, "任务已启动，请先停止再编辑")
+        try:
+            data = await request.json()
+        except ValueError:
+            raise HTTPException(400, "无效的 JSON 请求体")
+        if "name" in data:
+            name = str(data["name"]).strip()
+            if not name:
+                raise HTTPException(400, "任务名称不能为空")
+            job.name = name
+        if "script" in data:
+            script = str(data["script"]).strip()
+            if not script or not Path(script).is_file():
+                raise HTTPException(400, "脚本文件不存在，请填写绝对路径")
+            job.script = script
+        if "cron" in data:
+            try:
+                job.cron = validate_cron(str(data["cron"]).strip())
+            except ValueError as e:
+                raise HTTPException(400, f"cron 表达式非法：{e}")
+        if "enabled" in data:
+            job.enabled = bool(data["enabled"])
+        config_store.save()
+        return _json({"ok": True})
+
+    async def cron_delete(request: Request):
+        job = _cron_job(request.path_params["job_id"])
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        if job.id in cron_mgr.started:
+            raise HTTPException(409, "任务已启动，请先停止再删除")
+        config_store.config.cron_jobs = [j for j in config_store.config.cron_jobs
+                                         if j.id != job.id]
+        config_store.save()
+        return _json({"ok": True})  # 执行历史保留，便于回看
+
+    async def cron_start(request: Request):
+        job = _cron_job(request.path_params["job_id"])
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        cron_mgr.start(job.id)
+        return _json({"ok": True})
+
+    async def cron_stop(request: Request):
+        job = _cron_job(request.path_params["job_id"])
+        if not job:
+            raise HTTPException(404, "任务不存在")
+        cron_mgr.stop(job.id)
+        return _json({"ok": True})
+
+    async def cron_logs(request: Request):
+        job_id = request.query_params.get("job_id") or None
+        limit = max(1, min(500, _int_param(request, "limit", 100)))
+        return _json({"items": data_store.list_cron_logs(job_id=job_id,
+                                                         limit=limit)})
+
+    async def cron_log_detail(request: Request):
+        try:
+            lid = int(request.path_params["lid"])
+        except ValueError:
+            raise HTTPException(400, "日志 ID 非法")
+        row = data_store.get_cron_log(lid)
+        if not row:
+            raise HTTPException(404, "日志不存在")
+        return _json(row)
+
+    async def cron_logs_clear(request: Request):
+        try:
+            data = await request.json()
+        except ValueError:
+            data = {}
+        job_id = data.get("job_id") if isinstance(data, dict) else None
+        data_store.clear_cron_logs(str(job_id) if job_id else None)
+        return _json({"ok": True})
+
     # ---------------- MCP 服务 ----------------
     def mcp_list(request: Request):
         items = mcp.list_services()
@@ -939,6 +1079,15 @@ def create_app(data_dir: str | Path) -> Starlette:
             Route("/api/cache/{cid}", cache_delete, methods=["DELETE"]),
             Route("/api/errors", errors, methods=["GET"]),
             Route("/api/probe", probe, methods=["POST"]),
+            Route("/api/cron", cron_list, methods=["GET"]),
+            Route("/api/cron", cron_create, methods=["POST"]),
+            Route("/api/cron/logs", cron_logs, methods=["GET"]),
+            Route("/api/cron/logs/clear", cron_logs_clear, methods=["POST"]),
+            Route("/api/cron/logs/{lid}", cron_log_detail, methods=["GET"]),
+            Route("/api/cron/{job_id}", cron_update, methods=["PUT"]),
+            Route("/api/cron/{job_id}", cron_delete, methods=["DELETE"]),
+            Route("/api/cron/{job_id}/start", cron_start, methods=["POST"]),
+            Route("/api/cron/{job_id}/stop", cron_stop, methods=["POST"]),
             Route("/api/mcp", mcp_list, methods=["GET"]),
             Route("/api/mcp", mcp_create, methods=["POST"]),
             Route("/api/mcp/cache", mcp_cache_list, methods=["GET"]),

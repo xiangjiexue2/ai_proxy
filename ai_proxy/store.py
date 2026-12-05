@@ -72,6 +72,17 @@ CREATE TABLE IF NOT EXISTS request_latency (
     duration_ms INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_request_latency_day ON request_latency (day);
+CREATE TABLE IF NOT EXISTS cron_logs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    job_id TEXT NOT NULL,
+    job_name TEXT NOT NULL DEFAULT '',
+    ts REAL NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    duration_ms INTEGER NOT NULL DEFAULT 0,
+    output TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_cron_logs_job ON cron_logs (job_id, id);
 """
 
 
@@ -397,6 +408,70 @@ class DataStore:
             self._conn.execute(
                 "DELETE FROM mcp_log WHERE service_id = ?", (service_id,)
             )
+            self._conn.commit()
+
+    # ---------------- 定时任务执行历史 ----------------
+    def add_cron_log(self, job_id: str, job_name: str, status: str,
+                     exit_code: int | None, duration_ms: int, output: str,
+                     max_lines: int) -> None:
+        """追加一条执行记录，并全局保留最近 max_lines 条。"""
+        with self._lock:
+            self._conn.execute(
+                """INSERT INTO cron_logs
+                     (job_id, job_name, ts, status, exit_code, duration_ms, output)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (job_id, job_name, time.time(), status, exit_code,
+                 duration_ms, output),
+            )
+            self._conn.execute(
+                """DELETE FROM cron_logs WHERE id < (
+                       SELECT MIN(id) FROM (
+                           SELECT id FROM cron_logs ORDER BY id DESC LIMIT ?
+                       )
+                   )""",
+                (max_lines,),
+            )
+            self._conn.commit()
+
+    def list_cron_logs(self, job_id: str | None = None,
+                       limit: int = 100) -> list[dict[str, Any]]:
+        with self._lock:
+            if job_id:
+                rows = self._conn.execute(
+                    """SELECT id, job_id, job_name, ts, status, exit_code,
+                              duration_ms, output
+                       FROM cron_logs WHERE job_id = ?
+                       ORDER BY id DESC LIMIT ?""",
+                    (job_id, limit)).fetchall()
+            else:
+                rows = self._conn.execute(
+                    """SELECT id, job_id, job_name, ts, status, exit_code,
+                              duration_ms, output
+                       FROM cron_logs ORDER BY id DESC LIMIT ?""",
+                    (limit,)).fetchall()
+        items = []
+        for r in rows:
+            d = dict(r)
+            out = d.pop("output") or ""
+            d["preview"] = out[:300]
+            items.append(d)
+        return items
+
+    def get_cron_log(self, log_id: int) -> dict[str, Any] | None:
+        with self._lock:
+            r = self._conn.execute(
+                """SELECT id, job_id, job_name, ts, status, exit_code,
+                          duration_ms, output
+                   FROM cron_logs WHERE id = ?""", (log_id,)).fetchone()
+        return dict(r) if r else None
+
+    def clear_cron_logs(self, job_id: str | None = None) -> None:
+        with self._lock:
+            if job_id:
+                self._conn.execute("DELETE FROM cron_logs WHERE job_id = ?",
+                                   (job_id,))
+            else:
+                self._conn.execute("DELETE FROM cron_logs")
             self._conn.commit()
 
     # ---------------- 错误 ----------------
